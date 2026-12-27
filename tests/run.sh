@@ -55,7 +55,7 @@ suite() {	# suite LABEL linker-args...
 		link -dylib -install_name @rpath/libfoo.dylib "$d/libfoo.o" -o "$d/lib/libfoo.dylib" || exit 1
 		rp="-rpath @executable_path/lib" und="-undefined dynamic_lookup"
 	fi
-	for t in start files signals threads text rawsys spawn net context apple; do
+	for t in start files signals threads text rawsys spawn net context apple machine; do
 		link "$d/$t.o" -o "$d/$t" || exit 1
 	done
 	link "$d/usedylib.o" "$d/lib/libfoo.dylib" $rp -o "$d/usedylib" || exit 1
@@ -67,7 +67,7 @@ suite() {	# suite LABEL linker-args...
 
 	expect "$label start" 7 "hello 42 3.14 1.500000
 bye" env PREV_TEST=yes "$PREV" "$d/start" one "two words"
-	for t in files signals threads text rawsys spawn net context apple; do
+	for t in files signals threads text rawsys spawn net context apple machine; do
 		expect "$label $t" 0 ok "$PREV" "$d/$t"
 	done
 	expect "$label usedylib" 0 "libfoo init
@@ -102,6 +102,13 @@ for l in $labels; do
 done
 
 expect "not mach-o" 127 "prev: $PWD/run.sh: not a Mach-O file" "$PREV" "$PWD/run.sh"
+
+# Go's own linker and runtime, if Go is here to build with.
+if command -v go >/dev/null; then
+	if (cd cases/go && GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 GOFLAGS=-mod=mod go build -o "$OUT/gotest" .); then
+		expect "go" 0 "ok" "$PREV" "$OUT/gotest"
+	else bad "go build"; fi
+else echo "skip  go: not installed"; fi
 
 # Damaged files must be refused or load, but never crash the loader.
 if command -v python3 >/dev/null; then

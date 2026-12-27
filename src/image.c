@@ -206,11 +206,29 @@ static void parse_command(struct image *img, const struct load_command *lc)
 		img->strsize = d->strsize;
 		break;
 	}
+	case LC_DYSYMTAB: {
+		const struct dysymtab_command *d = (const void *)lc;
+		need(img, lc, sizeof *d);
+		if (d->nindirectsyms)
+			img->indirect = blob(img, d->indirectsymoff, (uint64_t)d->nindirectsyms * 4);
+		img->nindirect = d->nindirectsyms;
+		img->relocs = d->nextrel || d->nlocrel;
+		break;
+	}
 	case LC_MAIN:
 		need(img, lc, sizeof(struct entry_point_command));
 		img->entryoff = ((const struct entry_point_command *)lc)->entryoff;
 		img->has_main = true;
 		break;
+	case LC_UNIXTHREAD: {		/* what Go's linker writes */
+		const struct thread_command *t = (const void *)lc;
+		need(img, lc, sizeof *t);
+		if (t->flavor != x86_THREAD_STATE64)
+			die("%s: unknown thread state", img->path);
+		img->entryoff = t->reg[16];	/* rip: an address, made relative later */
+		img->unixthread = true;
+		break;
+	}
 	}
 }
 
@@ -440,8 +458,12 @@ struct image *image_load_main(const char *path)
 	struct image *img = image_open(path);
 	if (img->filetype != MH_EXECUTE)
 		die("%s: not an executable (file type %u)", path, img->filetype);
-	if (!img->has_main)
-		die("%s: no LC_MAIN entry point (static or pre-10.8 binary); not supported", path);
+	if (img->has_main)
+		img->unixthread = false;
+	else if (img->unixthread && img->entryoff >= img->vmbase)
+		img->entryoff -= img->vmbase;
+	else
+		die("%s: no entry point", path);
 	if (img->entryoff >= img->vmhi - img->vmbase)
 		die("%s: entry point outside the image", path);
 	/* Binding can append the unwinder to the list; it then gets its turn too. */

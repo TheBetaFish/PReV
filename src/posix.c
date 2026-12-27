@@ -222,7 +222,8 @@ int g_fcntl_arg(int fd, int cmd, long arg)
 	dbg("fcntl: unsupported command %d", cmd);
 	return fail(EINVAL);
 }
-static int g_fcntl(int fd, int cmd, ...)
+/* Returns long because Go looks at all 64 bits of the -1, as macOS's own provides. */
+static long g_fcntl(int fd, int cmd, ...)
 {
 	va_list ap;
 	va_start(ap, cmd);
@@ -242,6 +243,16 @@ int g_ioctl_arg(int fd, unsigned long req, void *arg)
 	case 0x80487414: return g_tcsetattr(fd, 0, arg);
 	case 0x80487415: return g_tcsetattr(fd, 1, arg);
 	case 0x80487416: return g_tcsetattr(fd, 2, arg);
+	case 0x20007461: return ioctl(fd, TIOCSCTTY, 0);
+	case 0x20007471: return ioctl(fd, TIOCNOTTY);
+	case 0x40047477: return ioctl(fd, TIOCGPGRP, arg);
+	case 0x80047476: return ioctl(fd, TIOCSPGRP, arg);
+	case 0x20007454: return grantpt(fd);
+	case 0x20007452: return unlockpt(fd);
+	case 0x40807453: {		/* TIOCPTYGNAME: name of the other end */
+		int e = ptsname_r(fd, arg, 128);
+		return e ? fail(e) : 0;
+	}
 	case 0x20006601: return fcntl(fd, F_SETFD, FD_CLOEXEC);
 	case 0x20006602: return fcntl(fd, F_SETFD, 0);
 	}
@@ -539,11 +550,76 @@ static struct d_passwd *g_getpwnam(const char *n) { return conv_pw(getpwnam(n));
 
 static struct { void *fn; bool info; } handlers[32];
 
+/* Every register, as X(Darwin's name, Linux's, FreeBSD's). */
+#define REGS(X) \
+	X(rax, REG_RAX, mc_rax) X(rbx, REG_RBX, mc_rbx) X(rcx, REG_RCX, mc_rcx) \
+	X(rdx, REG_RDX, mc_rdx) X(rdi, REG_RDI, mc_rdi) X(rsi, REG_RSI, mc_rsi) \
+	X(rbp, REG_RBP, mc_rbp) X(rsp, REG_RSP, mc_rsp) X(r8, REG_R8, mc_r8) \
+	X(r9, REG_R9, mc_r9) X(r10, REG_R10, mc_r10) X(r11, REG_R11, mc_r11) \
+	X(r12, REG_R12, mc_r12) X(r13, REG_R13, mc_r13) X(r14, REG_R14, mc_r14) \
+	X(r15, REG_R15, mc_r15) X(rip, REG_RIP, mc_rip) X(rflags, REG_EFL, mc_rflags)
+
+static void uc_to_darwin(const ucontext_t *h, struct d_uc *d, struct d_mcontext *m)
+{
+	memset(d, 0, sizeof *d);
+	memset(m, 0, sizeof *m);
+	d->mask = sigset_to_darwin(&h->uc_sigmask);
+	d->stack = h->uc_stack.ss_sp;
+	d->stack_size = h->uc_stack.ss_size;
+	d->stack_flags = (h->uc_stack.ss_flags & SS_ONSTACK ? 1 : 0) |
+	    (h->uc_stack.ss_flags & SS_DISABLE ? 4 : 0);
+	d->onstack = d->stack_flags & 1;
+	d->mcsize = sizeof *m;
+	d->mc = m;
+	m->cs = 0x2b;
+#ifdef __linux__
+#define X(name, linux_name, bsd_name) m->name = (uint64_t)h->uc_mcontext.gregs[linux_name];
+	m->trapno = (uint16_t)h->uc_mcontext.gregs[REG_TRAPNO];
+	m->err = (uint32_t)h->uc_mcontext.gregs[REG_ERR];
+	m->faultaddr = (uint64_t)h->uc_mcontext.gregs[REG_CR2];
+	if (h->uc_mcontext.fpregs)
+		memcpy(m->fxsave, h->uc_mcontext.fpregs, 512);
+#else
+#define X(name, linux_name, bsd_name) m->name = (uint64_t)h->uc_mcontext.bsd_name;
+	m->trapno = (uint16_t)h->uc_mcontext.mc_trapno;
+	m->err = (uint32_t)h->uc_mcontext.mc_err;
+	m->faultaddr = (uint64_t)h->uc_mcontext.mc_addr;
+	memcpy(m->fxsave, h->uc_mcontext.mc_fpstate, 512);
+#endif
+	REGS(X)
+#undef X
+}
+/* Handlers may change what the interrupted code resumes with. Copy that back. */
+static void uc_from_darwin(ucontext_t *h, const struct d_uc *d, uint32_t old_mask,
+    const uint8_t *old_fx)
+{
+	const struct d_mcontext *m = d->mc;
+#ifdef __linux__
+#define X(name, linux_name, bsd_name) h->uc_mcontext.gregs[linux_name] = (greg_t)m->name;
+	void *fx = h->uc_mcontext.fpregs;
+#else
+#define X(name, linux_name, bsd_name) h->uc_mcontext.bsd_name = (register_t)m->name;
+	void *fx = h->uc_mcontext.mc_fpstate;
+#endif
+	REGS(X)
+#undef X
+	/* Bytes 464 on belong to the kernel. */
+	if (fx && memcmp(m->fxsave, old_fx, 416))
+		memcpy(fx, m->fxsave, 416);
+	if (d->mask != old_mask)
+		sigset_to_host(d->mask, &h->uc_sigmask);
+}
+
+static int fpe_code(int c)
+{
+	return c == FPE_FLTDIV ? 1 : c == FPE_FLTOVF ? 2 : c == FPE_FLTUND ? 3 : c == FPE_FLTRES ? 4 :
+	    c == FPE_FLTINV ? 5 : c == FPE_FLTSUB ? 6 : c == FPE_INTDIV ? 7 : c == FPE_INTOVF ? 8 : 0;
+}
+
 static void on_signal(int hsig, siginfo_t *hi, void *uc)
 {
 	int e = errno, sig = sig_to_darwin(hsig);
 	void *fn = handlers[sig].fn;
-	(void)uc;
 
 	if (handlers[sig].info) {
 		struct d_siginfo d = { .signo = sig, .err = errno_to_darwin(hi->si_errno),
@@ -551,6 +627,8 @@ static void on_signal(int hsig, siginfo_t *hi, void *uc)
 		if (hsig == SIGSEGV || hsig == SIGBUS || hsig == SIGFPE || hsig == SIGILL ||
 		    hsig == SIGTRAP) {
 			d.addr = hi->si_addr;
+			if (hsig == SIGFPE && hi->si_code > 0)
+				d.code = fpe_code(hi->si_code);
 		} else {
 			d.pid = hi->si_pid;
 			d.uid = hi->si_uid;
@@ -558,14 +636,21 @@ static void on_signal(int hsig, siginfo_t *hi, void *uc)
 				d.status = hi->si_code == CLD_EXITED ? hi->si_status :
 				    sig_to_darwin(hi->si_status);
 		}
-		/* No Darwin ucontext yet, so handlers that inspect registers get NULL. */
-		((void (*)(int, struct d_siginfo *, void *))fn)(sig, &d, NULL);
+		struct d_uc du;
+		struct d_mcontext dm;
+		uint8_t fx[416];
+		uc_to_darwin(uc, &du, &dm);
+		uint32_t mask = du.mask;
+		memcpy(fx, dm.fxsave, sizeof fx);
+		((void (*)(int, struct d_siginfo *, void *))fn)(sig, &d, &du);
+		du.mc = &dm;
+		uc_from_darwin(uc, &du, mask, fx);
 	} else
 		((void (*)(int))fn)(sig);
 	errno = e;
 }
 
-static int g_sigaction(int sig, const struct d_sigaction *d, struct d_sigaction *old)
+static int set_action(int sig, const struct d_sigaction *d, struct d_sigaction *old)
 {
 	int h = sig_to_host(sig);
 	struct sigaction a, o;
@@ -611,6 +696,18 @@ static int g_sigaction(int sig, const struct d_sigaction *d, struct d_sigaction 
 		    (o.sa_flags & SA_NOCLDSTOP ? 8 : 0) | (o.sa_flags & SA_NODEFER ? 0x10 : 0) |
 		    (o.sa_flags & SA_NOCLDWAIT ? 0x20 : 0) | (ours && prev_info ? 0x40 : 0);
 	}
+	return 0;
+}
+/* The program's structures may be misaligned: Go's are. */
+static int g_sigaction(int sig, const struct d_sigaction *d, struct d_sigaction *old)
+{
+	struct d_sigaction in, out;
+	if (d)
+		memcpy(&in, d, sizeof in);
+	if (set_action(sig, d ? &in : NULL, old ? &out : NULL) < 0)
+		return -1;
+	if (old)
+		memcpy(old, &out, sizeof out);
 	return 0;
 }
 static void *g_signal(int sig, void *fn)
@@ -781,6 +878,7 @@ static long g_fpathconf(int fd, int d) { return pc(d) < 0 ? fail(EINVAL) : fpath
 int g_sysctlbyname(const char *name, void *old, size_t *oldlen, const void *new, size_t newlen)
 {
 	const char *s = NULL;
+	char host[256] = { 0 };
 	int64_t v = 0;
 	size_t w = 4;
 	(void)newlen;
@@ -791,7 +889,11 @@ int g_sysctlbyname(const char *name, void *old, size_t *oldlen, const void *new,
 	else if (!strcmp(name, "kern.osrelease")) s = OSRELEASE;
 	else if (!strcmp(name, "kern.osproductversion")) s = OSVERSION;
 	else if (!strcmp(name, "kern.osversion")) s = OSBUILD;
-	else if (!strcmp(name, "hw.machine")) s = "x86_64";
+	else if (!strcmp(name, "kern.hostname")) {
+		if (gethostname(host, sizeof host - 1) < 0)
+			return -1;
+		s = host;
+	} else if (!strcmp(name, "hw.machine")) s = "x86_64";
 	else if (!strcmp(name, "hw.ncpu") || !strcmp(name, "hw.activecpu") ||
 	    !strcmp(name, "hw.logicalcpu") || !strcmp(name, "hw.logicalcpu_max") ||
 	    !strcmp(name, "hw.physicalcpu") || !strcmp(name, "hw.physicalcpu_max"))
@@ -802,12 +904,31 @@ int g_sysctlbyname(const char *name, void *old, size_t *oldlen, const void *new,
 	} else if (!strcmp(name, "hw.pagesize")) {
 		v = sysconf(_SC_PAGESIZE);
 		w = 8;
+	} else if (!strcmp(name, "machdep.cpu.brand_string")) s = cpu_brand();
+	else if (!strcmp(name, "kern.boottime")) {
+		struct timespec now, up;
+		clock_gettime(CLOCK_REALTIME, &now);
+#ifdef __FreeBSD__
+		clock_gettime(CLOCK_UPTIME, &up);
+#else
+		clock_gettime(CLOCK_BOOTTIME, &up);
+#endif
+		struct d_timeval t = { now.tv_sec - up.tv_sec, 0, 0 };
+		if (old && (!oldlen || *oldlen < sizeof t))
+			return fail(ENOMEM);
+		if (old)
+			memcpy(old, &t, sizeof t);
+		if (oldlen)
+			*oldlen = sizeof t;
+		return 0;
 	} else if (!strcmp(name, "sysctl.proc_translated"))
 		v = 0;
 	else {
 		dbg("sysctlbyname: unknown name %s", name);
 		return fail(ENOENT);
 	}
+	if (!s && old && oldlen && *oldlen == 4 && v == (int32_t)v)
+		w = 4;			/* asked for as an int */
 	const void *src = s ? (const void *)s : &v;
 	size_t n = s ? strlen(s) + 1 : w;
 	if (old) {
@@ -822,12 +943,43 @@ int g_sysctlbyname(const char *name, void *old, size_t *oldlen, const void *new,
 static int g_sysctl(const int *mib, unsigned n, void *old, size_t *len, const void *new, size_t nl)
 {
 	static const struct { int a, b; const char *name; } m[] = {
-		{ 1, 1, "kern.ostype" }, { 1, 2, "kern.osrelease" }, { 6, 1, "hw.machine" },
-		{ 6, 3, "hw.ncpu" }, { 6, 24, "hw.memsize" }, { 6, 25, "hw.activecpu" },
+		{ 1, 1, "kern.ostype" }, { 1, 2, "kern.osrelease" }, { 1, 10, "kern.hostname" },
+		{ 1, 21, "kern.boottime" },
+		{ 6, 1, "hw.machine" },
+		{ 6, 3, "hw.ncpu" }, { 6, 7, "hw.pagesize" }, { 6, 24, "hw.memsize" }, { 6, 25, "hw.activecpu" },
 	};
+	/* Names without a well-known number get one of ours, by position in this list. */
+	static const char *const others[] = { "kern.osproductversion", "kern.osversion",
+	    "hw.logicalcpu", "hw.logicalcpu_max", "hw.physicalcpu", "hw.physicalcpu_max",
+	    "sysctl.proc_translated", "machdep.cpu.brand_string" };
+	enum { OURS = 0x50526556, NOTHERS = sizeof others / sizeof others[0] };
+
+	/* "Writing" a name to {0, 3} looks up its number. It needn't end in NUL. */
+	if (n == 2 && mib[0] == 0 && mib[1] == 3 && new && old && len) {
+		int r[2] = { -1, 0 };
+		for (size_t i = 0; i < sizeof m / sizeof m[0]; i++)
+			if (strlen(m[i].name) == strnlen(new, nl) && !memcmp(m[i].name, new, strnlen(new, nl)))
+				r[0] = m[i].a, r[1] = m[i].b;
+		for (int i = 0; i < NOTHERS; i++)
+			if (strlen(others[i]) == strnlen(new, nl) && !memcmp(others[i], new, strnlen(new, nl)))
+				r[0] = OURS, r[1] = i;
+		if (r[0] < 0) {
+			dbg("sysctl: unknown name %.*s", (int)strnlen(new, nl), (const char *)new);
+			return fail(ENOENT);
+		}
+		if (*len < sizeof r)
+			return fail(ENOMEM);
+		memcpy(old, r, sizeof r);
+		*len = sizeof r;
+		return 0;
+	}
+	if (n == 2 && mib[0] == OURS && mib[1] >= 0 && mib[1] < NOTHERS)
+		return g_sysctlbyname(others[mib[1]], old, len, new, nl);
 	for (size_t i = 0; n == 2 && i < sizeof m / sizeof m[0]; i++)
 		if (mib[0] == m[i].a && mib[1] == m[i].b)
 			return g_sysctlbyname(m[i].name, old, len, new, nl);
+	if (n == 6 && mib[0] == 4 && mib[1] == 17 && (mib[4] == 3 || mib[4] == 6) && len && !new)
+		return net_iflist(mib[4], mib[5], old, len);
 	dbg("sysctl: unknown mib %d.%d", n > 0 ? mib[0] : -1, n > 1 ? mib[1] : -1);
 	return fail(ENOENT);
 }
@@ -880,6 +1032,8 @@ const struct builtin posix_builtins[] = {
 	N("_mach_continuous_time", g_mach_absolute_time)
 	/* Without $INODE64 these mean an older, incompatible layout we don't offer. */
 	N("_stat$INODE64", g_stat) N("_lstat$INODE64", g_lstat) N("_fstat$INODE64", g_fstat)
+	N("_opendir", g_opendir) N("_stat64", g_stat) N("_lstat64", g_lstat) N("_fstat64", g_fstat) N("_fstatat64", g_fstatat)
+	N("_fdopendir", g_fdopendir) N("_readdir_r", g_readdir_r)
 	N("_fstatat$INODE64", g_fstatat) N("_readdir$INODE64", g_readdir) N("_readdir_r$INODE64", g_readdir_r)
 	N("_opendir$INODE64", g_opendir) N("_fdopendir$INODE64", g_fdopendir)
 	N("_rewinddir$INODE64", g_rewinddir) N("_telldir$INODE64", g_telldir)

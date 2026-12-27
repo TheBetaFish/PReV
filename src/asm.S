@@ -114,6 +114,15 @@ g_longjmp:
 	movq	48(%rdi), %rsp
 	jmpq	*56(%rdi)
 
+/* prev_enter_unixthread(entry, sp): start a program the way execve() does. */
+	.globl	prev_enter_unixthread
+	.hidden	prev_enter_unixthread
+	.type	prev_enter_unixthread, @function
+prev_enter_unixthread:
+	movq	%rsi, %rsp
+	xorl	%ebp, %ebp
+	jmpq	*%rdi
+
 /*
  * getcontext family. Darwin's ucontext_t keeps the signal mask at 4, the stack
  * at 8 and the link at 32; registers go in the machine part, from 56 on.

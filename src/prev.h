@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PREV_VERSION "0.3.0"
+#define PREV_VERSION "0.4.0"
 #define PREV_MAX_SEGS 32
 
 struct image;
@@ -44,7 +44,11 @@ struct image {
 	const void *syms;		/* struct nlist_64 */
 	uint32_t nsyms, strsize;
 	const char *strs;
+	const uint32_t *indirect;	/* pre-10.6 binding: symbol of each pointer */
+	uint32_t nindirect;
+	bool relocs;			/* has pre-10.6 relocation entries */
 	bool has_main, inited;
+	bool unixthread;		/* old-style entry: arguments on the stack */
 	/* thread-local storage template */
 	uint8_t *tls_init;
 	uint64_t tls_filesz, tls_memsz;

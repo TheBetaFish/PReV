@@ -7,6 +7,7 @@
  */
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +19,7 @@
 
 enum { T_STRING = 7, T_NULL = 16, T_DICT = 18, T_ARRAY = 19, T_DATA = 20, T_BOOLEAN = 21,
     T_NUMBER = 22, T_ERROR = 27, T_DATE = 42, T_TIMEZONE = 43, T_OTHER = 100, T_CERT, T_TRUST,
-    T_IDENTITY, T_KEY };
+    T_IDENTITY, T_KEY, T_POLICY };
 
 typedef const void *(*retain_fn)(const void *alloc, const void *v);
 typedef void (*release_fn)(const void *alloc, const void *v);
@@ -39,19 +40,26 @@ struct cf {
 	union {
 		int64_t i;
 		double d;
-		struct { release_fn release, release_value; equal_fn equal; };
+		struct { retain_fn retain; release_fn release, release_value; equal_fn equal; long room; };
 		struct { struct cf *domain, *info; long code; };
 	};
 	bool real;		/* a number that holds .d */
-	void *v[];		/* elements (keys, then values), or bytes */
+	void **v;		/* elements (keys, then values), or bytes: data, unless it grew */
+	void *data[];
 };
 #define BYTES(c) ((char *)(c)->v)
+
+/* A SecTrust: some references, then its settings. */
+enum { TR_CERTS, TR_POLICIES, TR_ANCHORS, TR_CHAIN, TR_SLOTS };
+struct trust { pthread_mutex_t lock; bool only, dated, done; int status; double at; char why[160]; };
+#define TRUST(c) ((struct trust *)((c)->v + TR_SLOTS))
 
 static struct cf *cf_make(int type, size_t bytes)
 {
 	struct cf *c = xcalloc(1, sizeof *c + bytes + 1);
 	c->refs = 1;
 	c->type = type;
+	c->v = c->data;
 	return c;
 }
 static struct cf *cf_bytes(int type, const void *b, size_t n)
@@ -81,11 +89,21 @@ static void g_CFRelease(struct cf *c)
 			if (c->type == T_DICT && c->release_value)
 				c->release_value(NULL, c->v[c->n + i]);
 		}
+	if (c->type == T_POLICY && c->domain)
+		g_CFRelease(c->domain);
+	if (c->type == T_TRUST) {
+		for (int i = 0; i < TR_SLOTS; i++)
+			if (c->v[i])
+				g_CFRelease(c->v[i]);
+		pthread_mutex_destroy(&TRUST(c)->lock);
+	}
 	if (c->type == T_ERROR) {
 		g_CFRelease(c->domain);
 		if (c->info)
 			g_CFRelease(c->info);
 	}
+	if (c->v != c->data)
+		free(c->v);
 	free(c);
 }
 static uint8_t g_CFEqual(const struct cf *a, const struct cf *b)
@@ -260,18 +278,49 @@ static struct cf *g_CFDataCreate(void *alloc, const uint8_t *b, long n)
 	(void)alloc;
 	return n < 0 ? NULL : cf_bytes(T_DATA, b, (size_t)n);
 }
+static struct cf *g_CFStringCreateExternalRepresentation(void *alloc, struct cf *s, uint32_t enc, uint8_t loss)
+{
+	(void)alloc; (void)loss;
+	return encoding_ok(enc) ? cf_bytes(T_DATA, s->v, (size_t)s->n) : NULL;
+}
 static const void *g_CFDataGetBytePtr(struct cf *c) { return c->v; }
 static long g_CFDataGetLength(struct cf *c) { return c->n; }
 
+static struct cf *array_new(size_t room, const struct callbacks *cb)
+{
+	struct cf *c = cf_make(T_ARRAY, room * sizeof(void *));
+	c->release = cb ? cb->release : NULL;
+	c->equal = cb ? cb->equal : NULL;
+	return c;
+}
+static struct cf *g_CFArrayCreateMutable(void *alloc, long limit, const struct callbacks *cb)
+{
+	struct cf *c = array_new(0, cb);
+	(void)alloc; (void)limit;
+	c->retain = cb ? cb->retain : NULL;
+	return c;
+}
+static void g_CFArrayAppendValue(struct cf *c, void *v)
+{
+	if (c->n >= c->room) {
+		long room = c->room ? c->room * 2 : 8;
+		void **bigger = xcalloc((size_t)room, sizeof *bigger);
+		if (c->n)
+			memcpy(bigger, c->v, (size_t)c->n * sizeof *bigger);
+		if (c->v != c->data)
+			free(c->v);
+		c->v = bigger;
+		c->room = room;
+	}
+	c->v[c->n++] = c->retain ? (void *)c->retain(NULL, v) : v;
+}
 static struct cf *g_CFArrayCreate(void *alloc, void **v, long n, const struct callbacks *cb)
 {
 	(void)alloc;
 	if (n < 0 || n > LONG_MAX / 64)
 		return NULL;
-	struct cf *c = cf_make(T_ARRAY, (size_t)n * sizeof *v);
+	struct cf *c = array_new((size_t)n, cb);
 	c->n = n;
-	c->release = cb ? cb->release : NULL;
-	c->equal = cb ? cb->equal : NULL;
 	for (long i = 0; i < n; i++)
 		c->v[i] = cb && cb->retain ? (void *)cb->retain(NULL, v[i]) : v[i];
 	return c;
@@ -397,6 +446,7 @@ static struct cf *g_SCDynamicStoreCopyProxies(void *store)
 
 #define SEC_UNIMPLEMENTED	(-4)
 #define SEC_PARAM		(-50)
+#define SEC_NOT_TRUSTED		(-67843)
 #define SEC_NO_TRUST_SETTINGS	(-25263)
 #define SEC_NOT_FOUND		(-25300)
 #define SEC_NO_KEYCHAIN		(-25307)
@@ -406,7 +456,7 @@ static struct cf *g_SecCopyErrorMessageString(int32_t status, void *reserved)
 	char b[64];
 	(void)reserved;
 	if (status == SEC_UNIMPLEMENTED)
-		return cf_new("PReV can't check certificates the macOS way");
+		return cf_new("PReV doesn't support this");
 	if (status == SEC_NOT_FOUND)
 		return cf_new("The specified item could not be found in the keychain.");
 	snprintf(b, sizeof b, "OSStatus %d", (int)status);
@@ -414,75 +464,52 @@ static struct cf *g_SecCopyErrorMessageString(int32_t status, void *reserved)
 }
 static struct cf *g_CFErrorCopyDescription(struct cf *c)
 {
+	/* Our own errors carry their text. */
+	if (c->info && c->info->type == T_DICT && c->info->n == 1 &&
+	    ((struct cf *)c->info->v[1])->type == T_STRING)
+		return g_CFRetain(c->info->v[1]);
 	return g_SecCopyErrorMessageString((int32_t)c->code, NULL);
 }
 
 static struct cf *g_SecCertificateCreateWithData(void *alloc, struct cf *data)
 {
 	(void)alloc;
-	return data && data->n ? cf_bytes(T_CERT, data->v, (size_t)data->n) : NULL;
+	/*
+	 * Like macOS, refuse what isn't a certificate. This is only the outer shape,
+	 * one DER sequence filling the data around another; checking comes later.
+	 */
+	const uint8_t *p = data ? (const uint8_t *)data->v : NULL;
+	size_t n = data ? (size_t)data->n : 0, len = 0, at = 2;
+	if (n < 4 || p[0] != 0x30)
+		return NULL;
+	if (p[1] < 0x80)
+		len = p[1];
+	else {
+		size_t more = p[1] & 0x7f;
+		if (!more || more > 4 || n < 3 + more)
+			return NULL;
+		while (more--)
+			len = len << 8 | p[at++];
+	}
+	if (len != n - at || !len || p[at] != 0x30)
+		return NULL;
+	return cf_bytes(T_CERT, data->v, n);
 }
 static struct cf *g_SecCertificateCopyData(struct cf *c) { return cf_bytes(T_DATA, c->v, (size_t)c->n); }
 static struct cf *g_SecCertificateCopySubjectSummary(struct cf *c) { (void)c; return cf_new("certificate"); }
 
-/* The host's trusted roots, a PEM file, as an array of certificates. */
+static struct cf *certs_from(const struct der *d, size_t n)
+{
+	struct cf *a = array_new(n, &cb_type);
+	for (size_t i = 0; i < n; i++)
+		a->v[a->n++] = cf_bytes(T_CERT, d[i].p, (size_t)d[i].n);
+	return a;
+}
 static struct cf *host_roots(void)
 {
-	static const char *const paths[] = { "/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem",
-	    "/etc/pki/tls/certs/ca-bundle.crt", "/usr/local/etc/ssl/cert.pem" };
-	struct cf **list = NULL, *array;
-	size_t n = 0, cap = 0, used = 0;
-	char line[256];
-	uint8_t *der = NULL;
-	uint32_t bits = 0;
-	int have = 0;
-	FILE *f = NULL;
-
-	for (size_t i = 0; !f && i < sizeof paths / sizeof paths[0]; i++)
-		f = fopen(paths[i], "re");
-	while (f && fgets(line, sizeof line, f)) {
-		if (!strncmp(line, "-----BEGIN CERTIFICATE", 22)) {
-			if (!der)
-				der = xcalloc(1, 65536);
-			used = 1;	/* der[0] is unused, so 1 means "inside, empty" */
-			bits = 0;
-			have = 0;
-		} else if (!strncmp(line, "-----END", 8)) {
-			if (used > 1) {
-				if (n == cap) {
-					cap = cap ? cap * 2 : 256;
-					struct cf **bigger = realloc(list, cap * sizeof *list);
-					if (!bigger)
-						break;
-					list = bigger;
-				}
-				list[n++] = cf_bytes(T_CERT, der + 1, used - 1);
-			}
-			used = 0;
-		} else if (used) {
-			static const char abc[] =
-			    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-			for (char *p = line; *p; p++) {
-				const char *q = strchr(abc, *p);
-				if (!q)
-					continue;
-				bits = bits << 6 | (uint32_t)(q - abc);
-				if ((have += 6) >= 8) {
-					have -= 8;
-					if (used < 65536)
-						der[used++] = (uint8_t)(bits >> have);
-				}
-			}
-		}
-	}
-	if (f)
-		fclose(f);
-	array = g_CFArrayCreate(NULL, (void **)list, (long)n, &cb_type);
-	for (size_t i = 0; i < n; i++)
-		g_CFRelease(list[i]);
-	free(list);
-	free(der);
-	return array;
+	size_t n;
+	const struct der *d = trust_roots(&n);
+	return certs_from(d, n);
 }
 /* Domains: 0 user, 1 administrator, 2 system. The host's roots are the system's. */
 static int32_t g_SecTrustSettingsCopyCertificates(uint32_t domain, struct cf **out)
@@ -504,49 +531,200 @@ static int32_t g_SecTrustSettingsCopyTrustSettings(struct cf *cert, uint32_t dom
 }
 
 /*
- * Asking macOS itself whether a certificate chain is good. We can't tell, so
- * the answer is always no. Never make any of these succeed without a real check.
+ * SecTrust: is this certificate chain genuine? trust.c decides. Whatever goes
+ * wrong here, the answer must be no.
  */
-static int32_t g_SecTrustCreateWithCertificates(void *certs, void *policies, struct cf **out)
+/* A single object or an array of them becomes an array we hold a reference to. */
+static struct cf *as_array(struct cf *c, bool certs)
 {
-	(void)certs; (void)policies;
-	if (!out)
+	if (!c)
+		return NULL;
+	struct cf *a = c->type == T_ARRAY ? g_CFArrayCreate(NULL, c->v, c->n, &cb_type) :
+	    g_CFArrayCreate(NULL, (void **)&c, 1, &cb_type);
+	for (long i = 0; certs && i < a->n; i++)
+		if (!a->v[i] || ((struct cf *)a->v[i])->type != T_CERT) {
+			g_CFRelease(a);
+			return NULL;
+		}
+	return a;
+}
+static void trust_set(struct cf *t, int slot, struct cf *v)
+{
+	if (t->v[slot])
+		g_CFRelease(t->v[slot]);
+	t->v[slot] = v;
+	TRUST(t)->done = false;
+}
+static int32_t g_SecTrustCreateWithCertificates(struct cf *certs, struct cf *policies, struct cf **out)
+{
+	struct cf *list = as_array(certs, true);
+	if (!out || !list || !list->n) {
+		if (list)
+			g_CFRelease(list);
 		return SEC_PARAM;
-	*out = cf_make(T_TRUST, 0);
+	}
+	struct cf *t = cf_make(T_TRUST, TR_SLOTS * sizeof(void *) + sizeof(struct trust));
+	pthread_mutex_init(&TRUST(t)->lock, NULL);
+	t->v[TR_CERTS] = list;
+	t->v[TR_POLICIES] = as_array(policies, false);
+	*out = t;
 	return 0;
 }
-static void trust_warning(void)
+static struct der *ders(struct cf *a, size_t *n)
 {
-	static int once;
-	if (!__atomic_exchange_n(&once, 1, __ATOMIC_RELAXED))
-		fprintf(stderr, "prev: this program asks macOS to check certificates, which isn't "
-		    "supported yet, so its secure connections will fail\n");
+	*n = a ? (size_t)a->n : 0;
+	struct der *d = xcalloc(*n + 1, sizeof *d);
+	for (size_t i = 0; i < *n; i++) {
+		struct cf *c = a->v[i];
+		d[i] = (struct der){ (const uint8_t *)c->v, c->n };
+	}
+	return d;
 }
-static uint8_t g_SecTrustEvaluateWithError(void *trust, struct cf **err)
+/* Call with the lock held. */
+static int trust_evaluate(struct cf *t)
 {
-	(void)trust;
-	trust_warning();
+	struct trust *s = TRUST(t);
+	struct trust_query q = { .anchors_only = t->v[TR_ANCHORS] && s->only, .has_time = s->dated,
+	    .time = (int64_t)(s->at + since1970) };
+	struct cf *pol = t->v[TR_POLICIES];
+	struct der *chain;
+	size_t n;
+
+	if (s->done)
+		return s->status;
+	trust_set(t, TR_CHAIN, NULL);
+	struct der *c = ders(t->v[TR_CERTS], &q.ncerts), *a = ders(t->v[TR_ANCHORS], &q.nanchors);
+	q.certs = c;
+	q.anchors = a;
+	s->status = 0;
+	/* Every policy must be satisfied; with none, only the chain is checked. */
+	for (long i = 0; !s->status && i < (pol ? pol->n : 1); i++) {
+		struct cf *p = pol ? pol->v[i] : NULL;
+		q.host = p && p->domain ? BYTES(p->domain) : NULL;
+		q.usage = !p || !p->code ? NULL : p->code == 1 ? "ssl_server" : "ssl_client";
+		if (p && p->domain && strlen(BYTES(p->domain)) != (size_t)p->domain->n) {
+			s->status = SEC_NOT_TRUSTED;	/* a NUL inside the name */
+			strcpy(s->why, "invalid host name");
+			break;
+		}
+		s->status = trust_check(&q, &chain, &n, s->why);
+		if (!s->status && !t->v[TR_CHAIN])
+			t->v[TR_CHAIN] = certs_from(chain, n);
+		trust_chain_free(chain, n);
+	}
+	if (!s->status && !t->v[TR_CHAIN]) {	/* an empty list of policies */
+		s->status = SEC_NOT_TRUSTED;
+		strcpy(s->why, "nothing to check the certificate for");
+	}
+	if (s->status)
+		dbg("certificate refused: %s", s->why);
+	free(c);
+	free(a);
+	s->done = true;
+	return s->status;
+}
+static uint8_t g_SecTrustEvaluateWithError(struct cf *t, struct cf **err)
+{
 	if (err)
-		*err = g_CFErrorCreate(NULL, kCFErrorDomainOSStatus, SEC_UNIMPLEMENTED, NULL);
+		*err = NULL;
+	pthread_mutex_lock(&TRUST(t)->lock);
+	int st = trust_evaluate(t);
+	if (st && err) {
+		struct cf *key = cf_new("NSLocalizedDescription"), *text = cf_new(TRUST(t)->why);
+		struct cf *info = g_CFDictionaryCreate(NULL, (void **)&key, (void **)&text, 1, &cb_type, &cb_type);
+		*err = g_CFErrorCreate(NULL, kCFErrorDomainOSStatus, st, info);
+		g_CFRelease(key);
+		g_CFRelease(text);
+		g_CFRelease(info);
+	}
+	pthread_mutex_unlock(&TRUST(t)->lock);
+	return st == 0;
+}
+static int32_t g_SecTrustEvaluate(struct cf *t, uint32_t *result)
+{
+	pthread_mutex_lock(&TRUST(t)->lock);
+	int st = trust_evaluate(t);
+	pthread_mutex_unlock(&TRUST(t)->lock);
+	if (result)
+		*result = st ? 5 : 4;	/* RecoverableTrustFailure, Unspecified (meaning fine) */
+	return result ? 0 : SEC_PARAM;
+}
+/* The verified chain, or just what was passed in if there isn't one. */
+static struct cf *g_SecTrustCopyCertificateChain(struct cf *t)
+{
+	pthread_mutex_lock(&TRUST(t)->lock);
+	struct cf *c = trust_evaluate(t) ? t->v[TR_CERTS] : t->v[TR_CHAIN];
+	g_CFRetain(c);
+	pthread_mutex_unlock(&TRUST(t)->lock);
+	return c;
+}
+static long g_SecTrustGetCertificateCount(struct cf *t)
+{
+	struct cf *c = g_SecTrustCopyCertificateChain(t);
+	long n = c->n;
+	g_CFRelease(c);
+	return n;
+}
+static void *g_SecTrustGetCertificateAtIndex(struct cf *t, long i)
+{
+	struct cf *c = g_SecTrustCopyCertificateChain(t);
+	void *v = g_CFArrayGetValueAtIndex(c, i);	/* the trust object keeps it alive */
+	g_CFRelease(c);
+	return v;
+}
+
+#define T_LOCK(t) pthread_mutex_lock(&TRUST(t)->lock)
+#define T_UNLOCK(t) pthread_mutex_unlock(&TRUST(t)->lock)
+static struct cf *policy(long usage, struct cf *host)
+{
+	struct cf *p = cf_make(T_POLICY, 0);
+	p->code = usage;
+	p->domain = host ? g_CFRetain(host) : NULL;
+	return p;
+}
+static struct cf *g_SecPolicyCreateSSL(uint8_t server, struct cf *host) { return policy(server ? 1 : 2, host); }
+static struct cf *g_SecPolicyCreateBasicX509(void) { return policy(0, NULL); }
+static int32_t g_SecTrustSetPolicies(struct cf *t, struct cf *policies)
+{
+	if (!policies)
+		return SEC_PARAM;
+	T_LOCK(t);
+	trust_set(t, TR_POLICIES, as_array(policies, false));
+	T_UNLOCK(t);
 	return 0;
 }
-static int32_t g_SecTrustEvaluate(void *trust, uint32_t *result)
+static int32_t g_SecTrustSetAnchorCertificates(struct cf *t, struct cf *anchors)
 {
-	(void)trust;
-	trust_warning();
-	if (result)
-		*result = 5;		/* kSecTrustResultRecoverableTrustFailure */
-	return SEC_UNIMPLEMENTED;
+	struct cf *list = as_array(anchors, true);
+	if (anchors && !list)
+		return SEC_PARAM;
+	T_LOCK(t);
+	trust_set(t, TR_ANCHORS, list);
+	TRUST(t)->only = list != NULL;
+	T_UNLOCK(t);
+	return 0;
 }
-static struct cf *g_SecPolicyCreateSSL(uint8_t server, void *host)
+static int32_t g_SecTrustSetAnchorCertificatesOnly(struct cf *t, uint8_t only)
 {
-	(void)server; (void)host;
-	return cf_make(T_OTHER, 0);
+	T_LOCK(t);
+	TRUST(t)->only = only;
+	TRUST(t)->done = false;
+	T_UNLOCK(t);
+	return 0;
 }
-static int32_t g_SecTrustSetAnchorCertificates(void) { return 0; }
-static int32_t g_SecTrustSetAnchorCertificatesOnly(void) { return 0; }
+static int32_t g_SecTrustSetVerifyDate(struct cf *t, struct cf *date)
+{
+	if (!date || date->type != T_DATE)
+		return SEC_PARAM;
+	T_LOCK(t);
+	TRUST(t)->at = date->d;
+	TRUST(t)->dated = true;
+	TRUST(t)->done = false;
+	T_UNLOCK(t);
+	return 0;
+}
+/* Revocation isn't checked; macOS too carries on when it can't find out. */
 static int32_t g_SecTrustSetOCSPResponse(void) { return 0; }
-static int32_t g_SecTrustSetVerifyDate(void) { return 0; }
 
 /* The keychain: there isn't one. */
 static int32_t g_SecKeychainCopyDomainDefault(int domain, void **out)
@@ -594,7 +772,8 @@ const struct builtin framework_builtins[] = {
 	G(CFStringGetCStringPtr) G(CFStringGetMaximumSizeForEncoding) G(CFStringGetCString)
 	G(CFStringGetBytes) G(CFDataGetTypeID) G(CFDataCreate) G(CFDataGetBytePtr)
 	G(CFDataGetLength) G(CFArrayGetTypeID) G(CFArrayCreate) G(CFArrayGetCount)
-	G(CFArrayGetValueAtIndex) G(CFDictionaryGetTypeID) G(CFDictionaryCreate)
+	G(CFArrayGetValueAtIndex) G(CFArrayCreateMutable) G(CFArrayAppendValue)
+	G(CFStringCreateExternalRepresentation) G(CFDictionaryGetTypeID) G(CFDictionaryCreate)
 	G(CFDictionaryGetValue) G(CFDictionaryGetValueIfPresent) G(CFDictionaryGetCount)
 	G(CFBooleanGetTypeID) G(CFBooleanGetValue) G(CFNumberGetTypeID) G(CFNumberCreate)
 	G(CFNumberGetValue) G(CFDateGetTypeID) G(CFDateCreate) G(CFDateGetAbsoluteTime)
@@ -615,7 +794,9 @@ const struct builtin framework_builtins[] = {
 	G(SecCertificateCopyData) G(SecCertificateCopySubjectSummary)
 	G(SecTrustSettingsCopyCertificates) G(SecTrustSettingsCopyTrustSettings)
 	G(SecTrustCreateWithCertificates) G(SecTrustEvaluateWithError) G(SecTrustEvaluate)
-	G(SecPolicyCreateSSL) G(SecTrustSetAnchorCertificates)
+	G(SecPolicyCreateSSL) G(SecPolicyCreateBasicX509) G(SecTrustSetPolicies)
+	G(SecTrustCopyCertificateChain) G(SecTrustGetCertificateCount)
+	G(SecTrustGetCertificateAtIndex) G(SecTrustSetAnchorCertificates)
 	G(SecTrustSetAnchorCertificatesOnly) G(SecTrustSetOCSPResponse) G(SecTrustSetVerifyDate)
 	G(SecKeychainCopyDomainDefault) G(SecKeychainFindGenericPassword)
 	G(SecKeychainAddGenericPassword) G(SecKeychainItemModifyAttributesAndData)
@@ -625,7 +806,8 @@ const struct builtin framework_builtins[] = {
 };
 bool framework_partial(const char *n)
 {
-	static const char *const names[] = { "CoreFoundation", "Security", "SystemConfiguration" };
+	static const char *const names[] = { "CoreFoundation", "IOKit", "Security",
+	    "SystemConfiguration" };
 	char full[128];
 
 	for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {

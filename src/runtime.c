@@ -23,6 +23,7 @@
 #include <sys/mount.h>
 #else
 #include <linux/futex.h>
+#include <mntent.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
 #endif
@@ -277,11 +278,16 @@ static int g_copyfile(const char *from, const char *to, void *state, uint32_t fl
 static void *g_copyfile_state_alloc(void) { return calloc(1, sizeof(struct copy_state)); }
 static int g_copyfile_state_get(struct copy_state *s, uint32_t what, void *out)
 {
-	if (what != 8)			/* COPYFILE_STATE_COPIED */
+	if (what == 8)			/* COPYFILE_STATE_COPIED */
+		*(off_t *)out = s->copied;
+	else if (what == 10)		/* COPYFILE_STATE_WAS_CLONED: a full copy every time */
+		*(bool *)out = false;
+	else
 		return fail(EINVAL);
-	*(off_t *)out = s->copied;
 	return 0;
 }
+/* Progress callbacks and the like aren't supported; copying works without them. */
+static int g_copyfile_state_set(void) { return fail(EINVAL); }
 /* Copy-on-write copies: callers fall back to copying. */
 static int g_clonefile(const char *a, const char *b, int f) { (void)a; (void)b; (void)f; return fail(ENOTSUP); }
 static int g_fclonefileat(int s, int d, const char *b, int f) { (void)s; (void)d; (void)b; (void)f; return fail(ENOTSUP); }
@@ -452,6 +458,38 @@ static int g_fstatfs(int fd, struct d_statfs *d)
 	return conv_statfs(fstatfs(fd, &h), &h, d);
 }
 
+/* The mounted filesystems. mode is only a hint about how fresh to be. */
+static int g_getfsstat(struct d_statfs *b, int size, int mode)
+{
+	int n = 0, room = b ? size / (int)sizeof *b : INT_MAX;
+	(void)mode;
+#ifdef __FreeBSD__
+	struct statfs *m;
+	int all = getmntinfo(&m, MNT_NOWAIT);
+	for (; n < all && n < room; n++)
+		if (b)
+			conv_statfs(0, &m[n], &b[n]);
+#else
+	struct mntent e;
+	char line[4096];
+	FILE *f = setmntent("/proc/self/mounts", "re");
+	if (!f)
+		return -1;
+	while (n < room && getmntent_r(f, &e, line, sizeof line)) {
+		if (b) {
+			if (g_statfs(e.mnt_dir, &b[n]) < 0)
+				memset(&b[n], 0, sizeof *b);	/* no permission: just the names */
+			snprintf(b[n].typename, sizeof b[n].typename, "%s", e.mnt_type);
+			snprintf(b[n].mnton, sizeof b[n].mnton, "%s", e.mnt_dir);
+			snprintf(b[n].mntfrom, sizeof b[n].mntfrom, "%s", e.mnt_fsname);
+		}
+		n++;
+	}
+	endmntent(f);
+#endif
+	return n;
+}
+
 static int g_pselect(int n, fd_set *r, fd_set *w, fd_set *e, const struct timespec *t,
     const uint32_t *mask)
 {
@@ -573,7 +611,7 @@ const struct builtin runtime_builtins[] = {
 	F(__divti3) F(__modti3) F(__udivti3) F(__umodti3) F(__floattidf) F(__floatuntidf)
 	F(__floattisf) F(__floatuntisf) F(__fixdfti) F(__fixsfti) F(__fixunsdfti) F(__fixunssfti)
 	G(copyfile) G(fcopyfile) G(copyfile_state_alloc) G(getcontext) G(setcontext) G(swapcontext)
-	G(makecontext) G(copyfile_state_free) G(copyfile_state_get)
+	G(makecontext) G(copyfile_state_free) G(copyfile_state_get) G(copyfile_state_set)
 	F(chroot) G(getattrlist) G(getattrlistbulk) G(fsetattrlist) G(fsctl) G(futimes)
 	G(gethostuuid) G(srandomdev) G(malloc_default_zone) G(malloc_create_zone)
 	G(malloc_set_zone_name) G(malloc_zone_malloc) G(malloc_zone_calloc) G(malloc_zone_realloc)
@@ -582,6 +620,8 @@ const struct builtin runtime_builtins[] = {
 	G(utimensat) G(futimens) G(statvfs) G(fstatvfs) G(pselect) G(confstr)
 	G(pthread_mach_thread_np) G(pthread_getschedparam) G(task_set_exception_ports)
 	G(CCRandomGenerateBytes) F(getloadavg)
+	N("_getfsstat64", g_getfsstat) N("_getfsstat$INODE64", g_getfsstat) G(getfsstat)
+	N("_statfs64", g_statfs) N("_fstatfs64", g_fstatfs)
 	N("_statfs$INODE64", g_statfs) N("_fstatfs$INODE64", g_fstatfs)
 	{ NULL, NULL }
 };

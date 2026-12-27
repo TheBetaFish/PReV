@@ -14,6 +14,7 @@
 #include "prev.h"
 
 extern char **environ;
+void prev_enter_unixthread(void *entry, void *sp) __attribute__((noreturn));
 bool prev_debug, prev_checking;
 unsigned prev_missing_count;
 int guest_argc;
@@ -137,8 +138,9 @@ int main(int argc, char **argv)
 
 	char *apple = xcalloc(1, strlen(guest_exe) + 32);
 	sprintf(apple, "executable_path=%s", guest_exe);
-	char *applev[] = { apple, NULL };
 
+	commpage_setup();
+	thread_setup();
 	stubs_seal();
 	image_protect_all();
 	if (image_needs_trap())
@@ -147,7 +149,32 @@ int main(int argc, char **argv)
 	int (*entry)(int, char **, char **, char **) =
 	    (int (*)(int, char **, char **, char **))image_addr(img, img->vmbase + img->entryoff);
 	dbg("entering %s at %p", guest_exe, (void *)entry);
+	/*
+	 * macOS puts these on the stack one after the other: argc, argv, NULL,
+	 * environment, NULL, apple, NULL. Go finds the program's path by walking
+	 * off the end of argv, so the order matters for every kind of program.
+	 */
+	size_t nenv = 0, k = 0;
+	while (environ[nenv])
+		nenv++;
+	uint64_t *raw = __builtin_alloca(((size_t)guest_argc + nenv + 8) * sizeof *raw);
+	uint64_t *sp = (uint64_t *)(((uintptr_t)raw + 15) & ~(uintptr_t)15);
+	sp[k++] = (uint64_t)guest_argc;
+	for (int a = 0; a < guest_argc; a++)
+		sp[k++] = (uint64_t)(uintptr_t)guest_argv[a];
+	sp[k++] = 0;
+	char **envp = (char **)&sp[k];
+	for (size_t e = 0; e < nenv; e++)
+		sp[k++] = (uint64_t)(uintptr_t)environ[e];
+	sp[k++] = 0;
+	char **applev = (char **)&sp[k];
+	sp[k++] = (uint64_t)(uintptr_t)apple;
+	sp[k++] = 0;
+	guest_argv = (char **)&sp[1];
+
 	errno = 0;
-	image_run_inits(img, guest_argc, guest_argv, environ, applev);
-	exit(entry(guest_argc, guest_argv, environ, applev));
+	image_run_inits(img, guest_argc, guest_argv, envp, applev);
+	if (img->unixthread)
+		prev_enter_unixthread((void *)entry, sp);
+	exit(entry(guest_argc, guest_argv, envp, applev));
 }

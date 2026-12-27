@@ -10,11 +10,13 @@ expects. There is no emulation and no Apple code; the C++ library is LLVM's.
 
 ## Status
 
-Version 0.3. Works for many C, C++ and Rust command-line programs. These official
-macOS builds run on Linux: `jq` 1.7.1, `ninja` 1.12.1, `protoc` 29.3,
+Version 0.4. Works for many C, C++, Rust and Go command-line programs. These
+official macOS builds run on Linux: `jq` 1.7.1, `ninja` 1.12.1, `protoc` 29.3,
 `clang-format` 18.1.8, `ripgrep` 14.1.1, `fd` 10.2.0, `hyperfine` 1.18.0, `uv`
-0.14.0, `oha` 1.8.0, `miniserve` 0.29.0, `dufs` 0.43.0 and the
-[static-curl](https://github.com/stunnel/static-curl) build of `curl` 8.11.0.
+0.14.0, `oha` 1.8.0, `miniserve` 0.29.0, `dufs` 0.43.0, the
+[static-curl](https://github.com/stunnel/static-curl) build of `curl` 8.11.0, and
+in Go `gh` 2.63.2, `rclone` 1.68.2, `caddy` 2.8.4, `lazygit` 0.44.1, `fzf` 0.56.3,
+`yq` 4.44.6 and `age` 1.2.0.
 
 | Area | State |
 | --- | --- |
@@ -24,12 +26,13 @@ macOS builds run on Linux: `jq` 1.7.1, `ninja` 1.12.1, `protoc` 29.3,
 | libSystem: files, processes, signals, pthreads, stdio, strings, maths | Broad subset (`prev --symbols`) |
 | Networking: TCP, UDP, Unix sockets, name lookup, `kqueue` | Works. IPv6 is written, but only its address handling has been tested |
 | HTTPS | Works for programs that bring their own TLS (OpenSSL, rustls), as most do |
-| HTTPS through Apple's Secure Transport, or asking macOS to check certificates | Missing: such connections are refused, never trusted unchecked |
+| Asking macOS to check a certificate, as Go programs do | Works, using the host's `libcrypto` and trusted certificates. Without them every certificate is refused |
+| HTTPS through Apple's Secure Transport | Missing: such connections fail |
 | Terminal settings (`termios`) | Works |
 | `kqueue` signal events, most of Mach and libdispatch, `dlopen` of files | Missing |
 | Raw `syscall` instructions | About 70 common calls |
 | C++: `libc++`, exceptions, RTTI, threads, `std::filesystem`; Rust panics | Works |
-| Go programs (`LC_UNIXTHREAD`) | Missing |
+| Go programs | Works, with or without cgo. Go's own tests pass for the runtime, `net/http`, `crypto/x509` and about 35 other packages, bar a few cases |
 | Objective-C, AppKit and other frameworks | Missing, apart from a few functions common in command-line tools |
 | arm64-only programs | Out of scope for now: would need an arm64 host or an emulator |
 
@@ -37,9 +40,25 @@ To see what a program needs that PReV lacks:
 
     ./prev --check path/to/macos-program
 
+Known gaps for Go programs: watching folders through Apple's FSEvents (`docker
+compose` needs it), `ptrace`, extended attributes, and network interfaces'
+multicast addresses, which come back empty.
+
 Missing functions don't stop a program from starting. PReV stops it, naming
 the function, if it calls one. `PREV_DEBUG=1` shows what the loader does, and
 `PREV_ROOT=DIR` makes it look for macOS libraries under `DIR` first.
+
+### Running Mac programs by name
+
+A Mac program started by another Mac program just works. For your shell and other
+Linux programs to start one directly, tell Linux that PReV opens such files,
+giving the full path to your `prev`:
+
+    printf '%s\n' ':macho:M::\xcf\xfa\xed\xfe\x07\x00\x00\x01::/usr/local/bin/prev:' | sudo tee /etc/binfmt.d/prev.conf
+    sudo systemctl restart systemd-binfmt
+
+This covers x86-64 files, not universal ones. To undo it, delete the file and
+restart the service again.
 
 PReV is not a sandbox. A Mac program run with it can do anything you can.
 
@@ -51,7 +70,7 @@ PReV is not a sandbox. A Mac program run with it can do anything you can.
    whose types agree everywhere (`strlen`, `printf`, `sin`) go straight to the
    host's libc.
 3. Where they disagree there is a shim: `posix.c`, `thread.c`, `libc.c`, `net.c`,
-   `tty.c`, `spawn.c`, `locale.c` and `runtime.c`. `darwin.h` describes the Darwin
+   `tty.c`, `spawn.c`, `locale.c`, `runtime.c`, `unixapi.c` and `sysinfo.c`. `darwin.h` describes the Darwin
    side and `translate.c` converts errno values, signals, flags and `struct stat`.
 4. `trap.c` handles programs that make system calls directly. On Linux a
    seccomp filter turns Darwin call numbers into `SIGSYS`; FreeBSD kernels
@@ -62,8 +81,12 @@ PReV is not a sandbox. A Mac program run with it can do anything you can.
 6. `kqueue.c` builds `kqueue` out of `epoll`, `timerfd`, `inotify` and friends on
    Linux. FreeBSD has the real one.
 7. `frameworks.c` has basic CoreFoundation values and the few SystemConfiguration
-   and Security calls that command-line programs share. The trusted root
-   certificates it reports are the host's.
+   and Security calls that command-line programs share. `trust.c` checks
+   certificates for it with the host's `libcrypto`, loaded only when needed.
+8. Go brings its own runtime and depends on details most programs never see: the
+   order of things on the starting stack, a slot at `%gs:0x30` in every thread,
+   and signal handlers that change the interrupted code's registers. `main.c`,
+   `thread.c` and `posix.c` provide those.
 
 To add a function, write it in the matching file and list it in the table at
 the end: `F(name)` passes the host's through, `G(name)` uses `g_name`. Use `F`
@@ -96,7 +119,8 @@ Zig, so they check PReV's idea of the ABI against the true one.
     pip install ziglang
     make check ZIG="python3 -m ziglang"
 
-With `ld64.lld` installed they also cover chained fixups.
+With `ld64.lld` installed they also cover chained fixups, and with `go` a Go
+program.
 
 ## License
 

@@ -16,11 +16,13 @@
 #define MH_EXECUTE		2
 #define MH_DYLIB		6
 #define MH_BUNDLE		8
+#define MH_TWOLEVEL	0x80
 #define MH_PIE			0x200000
 
 #define LC_REQ_DYLD		0x80000000u
 #define LC_SEGMENT_64		0x19
 #define LC_SYMTAB		0x2
+#define LC_DYSYMTAB		0xb
 #define LC_UNIXTHREAD		0x5
 #define LC_LOAD_DYLIB		0xc
 #define LC_ID_DYLIB		0xd
@@ -38,6 +40,8 @@
 #define SG_READ_ONLY		0x10
 
 #define SECTION_TYPE		0xff
+#define S_NON_LAZY_SYMBOL_POINTERS	0x6
+#define S_LAZY_SYMBOL_POINTERS	0x7
 #define S_MOD_INIT_FUNC_POINTERS	0x9
 #define S_THREAD_LOCAL_REGULAR	0x11
 #define S_THREAD_LOCAL_ZEROFILL	0x12
@@ -62,6 +66,11 @@ struct section_64 {
 	uint32_t reserved1, reserved2, reserved3;
 };
 struct symtab_command { uint32_t cmd, cmdsize, symoff, nsyms, stroff, strsize; };
+struct dysymtab_command {
+	uint32_t cmd, cmdsize, unused[12];
+	uint32_t indirectsymoff, nindirectsyms, extreloff, nextrel, locreloff, nlocrel;
+};
+#define N_WEAK_REF	0x40
 struct nlist_64 { uint32_t strx; uint8_t type, sect; uint16_t desc; uint64_t value; };
 #define N_STAB	0xe0
 #define N_TYPE	0x0e
@@ -71,6 +80,8 @@ struct dylib_command {
 };
 struct rpath_command { uint32_t cmd, cmdsize, path_off; };
 struct linkedit_data_command { uint32_t cmd, cmdsize, dataoff, datasize; };
+struct thread_command { uint32_t cmd, cmdsize, flavor, count; uint64_t reg[21]; };
+#define x86_THREAD_STATE64	4
 struct entry_point_command { uint32_t cmd, cmdsize; uint64_t entryoff, stacksize; };
 struct dyld_info_command {
 	uint32_t cmd, cmdsize;

@@ -2,6 +2,7 @@
 #ifndef PREV_DARWIN_H
 #define PREV_DARWIN_H
 #include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -39,6 +40,30 @@ struct d_siginfo {
 	uint64_t pad[7];
 };
 _Static_assert(sizeof(struct d_siginfo) == 104, "d_siginfo");
+
+/* What a signal handler gets as its third argument. */
+struct d_mcontext {
+	uint16_t trapno, cpu;
+	uint32_t err;
+	uint64_t faultaddr;
+	uint64_t rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp, r8, r9, r10, r11, r12, r13, r14, r15,
+	    rip, rflags, cs, fs, gs;
+	uint32_t fpreserved[2];
+	uint8_t fxsave[512];
+	uint32_t fpreserved1, pad;
+};
+_Static_assert(sizeof(struct d_mcontext) == 712, "d_mcontext");
+struct d_uc {
+	int32_t onstack;
+	uint32_t mask;
+	void *stack;
+	uint64_t stack_size;
+	int32_t stack_flags, pad;
+	void *link;
+	uint64_t mcsize;
+	struct d_mcontext *mc;
+};
+_Static_assert(sizeof(struct d_uc) == 56, "d_uc");
 
 struct d_sigaction { void *handler; uint32_t mask; int32_t flags; };
 struct d_flock { int64_t start, len; int32_t pid; int16_t type, whence; };
@@ -97,6 +122,26 @@ int g_execve(const char *path, char *const argv[], char *const envp[]);
 pid_t g_wait4(pid_t pid, int *st, int opt, void *ru);
 int g_sysctlbyname(const char *name, void *old, size_t *oldlen, const void *new, size_t newlen);
 
+/* trust.c */
+struct der { const uint8_t *p; long n; };
+struct trust_query {
+	const struct der *certs, *anchors;	/* the certificate in question comes first */
+	size_t ncerts, nanchors;
+	bool anchors_only;		/* ignore the host's roots */
+	const char *host;		/* name or address it must be for, or NULL */
+	const char *usage;		/* "ssl_server", "ssl_client" or NULL */
+	bool has_time;
+	int64_t time;			/* pretend it's this time, not now */
+};
+const struct der *trust_roots(size_t *n);
+/* Returns 0 only if the chain is good; otherwise an OSStatus, and err says why. */
+int trust_check(const struct trust_query *q, struct der **chain, size_t *nchain, char err[160]);
+void trust_chain_free(struct der *chain, size_t n);
+
+void commpage_setup(void);	/* sysinfo.c */
+const char *cpu_brand(void);
+void thread_setup(void);	/* thread.c: call on each new thread */
+
 char *runtime_file(const char *file);	/* image.c */
 
 int g_access(const char *p, int mode);
@@ -123,6 +168,7 @@ ssize_t g_sendmsg(int fd, const struct d_msghdr *d, int fl);
 ssize_t g_recvmsg(int fd, struct d_msghdr *d, int fl);
 int g_setsockopt(int fd, int level, int opt, const void *v, uint32_t len);
 int g_getsockopt(int fd, int level, int opt, void *v, uint32_t *len);
+int net_iflist(int what, int only, void *old, size_t *len);	/* for sysctl */
 int g_kqueue(void);
 int g_kevent(int kq, const void *in, int nin, void *out, int nout, const struct timespec *ts);
 void kqueue_forget(int fd);	/* call before closing a descriptor */
@@ -134,7 +180,8 @@ int g_tcsetattr(int fd, int when, const struct d_termios *d);
 struct builtin { const char *name; void *addr; };
 extern const struct builtin posix_builtins[], thread_builtins[], libc_builtins[],
     spawn_builtins[], locale_builtins[], runtime_builtins[], framework_builtins[],
-    net_builtins[], kqueue_builtins[], tty_builtins[];
+    net_builtins[], kqueue_builtins[], tty_builtins[],
+    unixapi_builtins[], sysinfo_builtins[];
 void libc_init(void);
 int maskrune(int32_t c, unsigned long f);	/* in the current locale */
 

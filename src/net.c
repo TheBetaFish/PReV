@@ -798,6 +798,8 @@ static void *if_addr(const struct sockaddr *s, const char *name, struct d_sockad
 		/* sockaddr_dl: index, type, name length, address length, selector, data */
 		const struct sockaddr_ll *l = (const void *)s;
 		size_t nl = strlen(name), al = l->sll_halen > 8 ? 8 : l->sll_halen;
+		if (l->sll_hatype == 772)	/* loopback has no address, not a zero one */
+			al = 0;
 		uint16_t index = (uint16_t)l->sll_ifindex;
 		d->len = (uint8_t)(8 + nl + al < 20 ? 20 : 8 + nl + al);
 		d->family = D_AF_LINK;
@@ -843,6 +845,121 @@ static int g_getifaddrs(struct d_ifaddrs **out)
 	}
 	freeifaddrs(h);
 	return 0;
+}
+static void g_freeifaddrs(struct d_ifaddrs *i);
+
+/*
+ * sysctl(CTL_NET, PF_ROUTE, 0, family, NET_RT_IFLIST or IFLIST2, index): the
+ * same list as a series of routing messages. Go reads interfaces this way.
+ */
+struct msgs { uint8_t *b; size_t n, room; };
+static void *msg_add(struct msgs *m, const void *p, size_t n)
+{
+	size_t pad = (n + 3) & ~(size_t)3;
+	if (m->n + pad > m->room) {
+		m->room = (m->room + pad) * 2;
+		uint8_t *bigger = xcalloc(1, m->room);
+		if (m->n)
+			memcpy(bigger, m->b, m->n);
+		free(m->b);
+		m->b = bigger;
+	}
+	void *at = m->b + m->n;
+	if (p)
+		memcpy(at, p, n);
+	m->n += pad;
+	return at;
+}
+static void msg_addr(struct msgs *m, const void *a)
+{
+	static const uint8_t none[4] = { 4 };		/* an absent address still takes space */
+	const struct d_sockaddr *s = a;
+	msg_add(m, s ? a : none, s ? s->len : 4);
+}
+static void put16(uint8_t *p, size_t at, uint16_t v) { memcpy(p + at, &v, 2); }
+static void put32(uint8_t *p, size_t at, uint32_t v) { memcpy(p + at, &v, 4); }
+
+int net_iflist(int what, int only, void *old, size_t *len)
+{
+	struct d_ifaddrs *all, *i, *k;
+	struct msgs m = { NULL, 0, 0 };
+	int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), r = 0;
+
+	if (g_getifaddrs(&all) < 0) {
+		if (s >= 0)
+			close(s);
+		return -1;
+	}
+	for (i = all; i; i = i->next) {
+		unsigned index = if_nametoindex(i->name);
+		for (k = all; k != i && strcmp(k->name, i->name); k = k->next)
+			;
+		if (k != i || !index || (only && (unsigned)only != index))
+			continue;		/* each interface once */
+
+		size_t start = m.n, hdr = what == 6 ? 160 : 112, data = what == 6 ? 32 : 16;
+		struct d_sockaddr *link = NULL, plain;
+		for (k = i; k; k = k->next)
+			if (!strcmp(k->name, i->name) && k->addr &&
+			    ((struct d_sockaddr *)k->addr)->family == D_AF_LINK)
+				link = k->addr;
+		if (!link) {			/* the name must be there even so */
+			size_t nl = strlen(i->name);
+			memset(&plain, 0, sizeof plain);
+			plain.len = 20;
+			plain.family = D_AF_LINK;
+			put16((uint8_t *)plain.data, 0, (uint16_t)index);
+			plain.data[2] = i->flags & 8 ? 24 : 6;
+			plain.data[3] = (char)nl;
+			memcpy(plain.data + 6, i->name, nl > 15 ? 15 : nl);
+			if (8 + nl > 20)
+				plain.len = (uint8_t)(8 + nl);
+			link = &plain;
+		}
+		struct ifreq q;
+		memset(&q, 0, sizeof q);
+		snprintf(q.ifr_name, sizeof q.ifr_name, "%s", i->name);
+		int mtu = s >= 0 && !ioctl(s, SIOCGIFMTU, &q) ? q.ifr_mtu : 0;
+		uint8_t *h = msg_add(&m, NULL, hdr);
+		h[2] = 5;			/* RTM_VERSION */
+		h[3] = what == 6 ? 0x12 : 0xe;	/* RTM_IFINFO2, RTM_IFINFO */
+		put32(h, 4, 0x10);		/* RTA_IFP */
+		put32(h, 8, i->flags);
+		put16(h, 12, (uint16_t)index);
+		h[data] = (uint8_t)link->data[2];
+		h[data + 3] = (uint8_t)link->data[4];
+		put32(h, data + 8, (uint32_t)mtu);
+		msg_addr(&m, link);
+		put16(m.b, start, (uint16_t)(m.n - start));
+
+		for (k = all; k; k = k->next) {
+			if (strcmp(k->name, i->name) || !k->addr ||
+			    ((struct d_sockaddr *)k->addr)->family == D_AF_LINK)
+				continue;
+			start = m.n;
+			h = msg_add(&m, NULL, 20);
+			h[2] = 5;
+			h[3] = 0xc;		/* RTM_NEWADDR */
+			put32(h, 4, 0x4 | 0x20 | 0x80);	/* NETMASK, IFA, BRD, in that order */
+			put16(h, 12, (uint16_t)index);
+			msg_addr(&m, k->mask);
+			msg_addr(&m, k->addr);
+			msg_addr(&m, k->dst);
+			put16(m.b, start, (uint16_t)(m.n - start));
+		}
+	}
+	if (s >= 0)
+		close(s);
+	g_freeifaddrs(all);
+	if (old && *len < m.n) {
+		errno = ENOMEM;
+		r = -1;
+	} else if (old && m.n)
+		memcpy(old, m.b, m.n);
+	if (!r)
+		*len = m.n;
+	free(m.b);
+	return r;
 }
 static void g_freeifaddrs(struct d_ifaddrs *i)
 {

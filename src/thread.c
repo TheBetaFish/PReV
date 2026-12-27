@@ -12,6 +12,9 @@
 #include <unistd.h>
 #ifdef __FreeBSD__
 #include <pthread_np.h>
+#include <machine/sysarch.h>
+#else
+#include <sys/syscall.h>
 #endif
 #include "darwin.h"
 #include "prev.h"
@@ -225,9 +228,42 @@ static int g_pthread_attr_getstacksize(struct obj *o, size_t *n)
 {
 	return ret(pthread_attr_getstacksize(o->host, n));
 }
+/*
+ * On macOS %gs points at the thread's own data: itself first, then slots for
+ * each key. Compilers rarely use that directly, but Go keeps its current
+ * goroutine in slot 6. Linux and FreeBSD use %fs and leave %gs alone.
+ */
+void thread_setup(void)
+{
+	static _Thread_local uint64_t slots[768];
+	slots[0] = (uint64_t)pthread_self();
+#ifdef __FreeBSD__
+	int r = amd64_set_gsbase(slots);
+#else
+	int r = (int)syscall(SYS_arch_prctl, 0x1001 /* ARCH_SET_GS */, slots);
+#endif
+	if (r < 0)
+		die("cannot set up thread-local storage: %s", strerror(errno));
+}
+
+struct start { void *(*fn)(void *); void *arg; };
+static void *start_thread(void *p)
+{
+	struct start s = *(struct start *)p;
+	free(p);
+	thread_setup();
+	return s.fn(s.arg);
+}
 static int g_pthread_create(pthread_t *t, const struct obj *a, void *(*fn)(void *), void *arg)
 {
-	return ret(pthread_create(t, a ? a->host : NULL, fn, arg));
+	struct start *s = malloc(sizeof *s);
+	if (!s)
+		return ret(ENOMEM);
+	*s = (struct start){ fn, arg };
+	int r = pthread_create(t, a ? a->host : NULL, start_thread, s);
+	if (r)
+		free(s);
+	return ret(r);
 }
 static int g_pthread_join(pthread_t t, void **v) { return ret(pthread_join(t, v)); }
 static int g_pthread_detach(pthread_t t) { return ret(pthread_detach(t)); }

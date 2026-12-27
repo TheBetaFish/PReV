@@ -381,6 +381,50 @@ static bool has_pagezero(const struct image *img)
 	    s->filesize == 0 && s->initprot == 0;
 }
 
+/*
+ * How things were bound before LC_DYLD_INFO, and by older versions of Go's
+ * linker: each entry of a pointer section has an entry in the "indirect"
+ * table that names its symbol. The library's number is in the symbol.
+ */
+static void do_indirect(struct image *img)
+{
+	const struct mach_header_64 *mh = (const void *)img->file;
+	const struct load_command *lc = (const void *)(mh + 1);
+	const struct nlist_64 *syms = img->syms;
+
+	for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const void *)((const char *)lc + lc->cmdsize)) {
+		if (lc->cmd != LC_SEGMENT_64)
+			continue;
+		const struct segment_command_64 *g = (const void *)lc;
+		const struct section_64 *s = (const void *)(g + 1);
+		for (uint32_t k = 0; k < g->nsects; k++, s++) {
+			uint32_t type = s->flags & SECTION_TYPE;
+			if (type != S_NON_LAZY_SYMBOL_POINTERS && type != S_LAZY_SYMBOL_POINTERS)
+				continue;
+			uint64_t n = s->size / 8;
+			if (!image_has(img, s->addr, s->size) || s->reserved1 > img->nindirect ||
+			    n > img->nindirect - s->reserved1)
+				die("%s: malformed symbol pointers", img->path);
+			uint64_t *at = image_addr(img, s->addr);
+			for (uint64_t j = 0; j < n; j++) {
+				uint32_t x = img->indirect[s->reserved1 + j];
+				if (x & 0xc0000000)	/* local: already an address */
+					continue;
+				if (x >= img->nsyms || syms[x].strx >= img->strsize ||
+				    !memchr(img->strs + syms[x].strx, 0, img->strsize - syms[x].strx))
+					die("%s: malformed symbol pointers", img->path);
+				if ((syms[x].type & N_TYPE) == N_SECT) {
+					at[j] = syms[x].value;
+					continue;
+				}
+				int64_t lib = img->mhflags & MH_TWOLEVEL ? syms[x].desc >> 8 : 0xfe;
+				at[j] = resolve(img, lib == 0xfe ? -2 : lib == 0xff ? -1 : lib,
+				    img->strs + syms[x].strx, syms[x].desc & N_WEAK_REF);
+			}
+		}
+	}
+}
+
 void image_fixup(struct image *img)
 {
 	bool pz = has_pagezero(img);
@@ -393,6 +437,8 @@ void image_fixup(struct image *img)
 		do_bind(img, stream(img, d->bind_off, d->bind_size), pz, false, false);
 		do_bind(img, stream(img, d->lazy_bind_off, d->lazy_bind_size), pz, true, false);
 		do_bind(img, stream(img, d->weak_bind_off, d->weak_bind_size), pz, false, true);
-	} else
+	} else if (!img->relocs && !img->slide)
+		do_indirect(img);
+	else
 		die("%s: uses pre-10.6 relocations; not supported", img->path);
 }

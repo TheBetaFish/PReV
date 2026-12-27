@@ -25,7 +25,7 @@ void builtin_init(void)
 	};
 	const struct builtin *src[] = { core, posix_builtins, thread_builtins, libc_builtins,
 	    spawn_builtins, locale_builtins, runtime_builtins, framework_builtins,
-	    net_builtins, kqueue_builtins, tty_builtins };
+	    net_builtins, kqueue_builtins, tty_builtins, unixapi_builtins, sysinfo_builtins };
 
 	for (int pass = 0; pass < 2; pass++) {
 		count = 0;
@@ -44,6 +44,7 @@ bool builtin_dylib(const char *n)
 	static const char *const names[] = {
 		"/usr/lib/libSystem.B.dylib", "/usr/lib/libSystem.dylib", "/usr/lib/libc.dylib",
 		"/usr/lib/libm.dylib", "/usr/lib/libpthread.dylib", "/usr/lib/libdl.dylib",
+		"/usr/lib/libresolv.9.dylib", "/usr/lib/libresolv.dylib",
 	};
 	for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
 		if (!strcmp(n, names[i]))
