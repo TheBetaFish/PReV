@@ -33,18 +33,36 @@ void die(const char *fmt, ...)
 	_exit(127);	/* not exit(): guest atexit handlers must not run now */
 }
 
+static void say(const char *what, const char *fmt, va_list ap)
+{
+	/* One write, so that lines from different threads don't mix. */
+	char b[1024];
+	int e = errno;
+	size_t n = (size_t)snprintf(b, sizeof b, "prev: %s", what);
+	int m = vsnprintf(b + n, sizeof b - n - 1, fmt, ap);
+	n += m < 0 ? 0 : (size_t)m < sizeof b - n - 1 ? (size_t)m : sizeof b - n - 2;
+	b[n++] = '\n';
+	fwrite(b, 1, n, stderr);
+	errno = e;
+}
 void dbg(const char *fmt, ...)
 {
 	va_list ap;
-	int e = errno;
 	if (!prev_debug)
 		return;
 	va_start(ap, fmt);
-	fputs("prev: ", stderr);
-	vfprintf(stderr, fmt, ap);
-	fputc('\n', stderr);
+	say("", fmt, ap);
 	va_end(ap);
-	errno = e;
+}
+void warn(const char *fmt, ...)
+{
+	va_list ap;
+	const char *off = getenv("PREV_WARN");
+	if (off && !strcmp(off, "0"))
+		return;
+	va_start(ap, fmt);
+	say("warning: ", fmt, ap);
+	va_end(ap);
 }
 
 void *xcalloc(size_t n, size_t sz)
@@ -88,7 +106,8 @@ static void usage(FILE *f, int code)
 	      "       prev --version\n"
 	      "environment:\n"
 	      "  PREV_ROOT=DIR   look for macOS libraries under DIR first\n"
-	      "  PREV_DEBUG=1    explain what the loader is doing\n", f);
+	      "  PREV_DEBUG=1    explain what the loader is doing\n"
+	      "  PREV_WARN=0     hide warnings about things PReV only pretends to do\n", f);
 	exit(code);
 }
 

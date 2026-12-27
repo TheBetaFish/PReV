@@ -545,7 +545,11 @@ static int g_CCRandomGenerateBytes(void *p, size_t n)
 	return 0;
 }
 /* Programs use this to opt out of the crash reporter, which we don't have. */
-static int g_task_set_exception_ports(void) { return 0; }
+static int g_task_set_exception_ports(void)
+{
+	STUB("Mach exceptions aren't delivered; crashes arrive as signals only");
+	return 0;
+}
 
 /* ---- makecontext and friends; the switching itself is in asm.S ---- */
 

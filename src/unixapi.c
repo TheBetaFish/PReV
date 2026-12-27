@@ -187,6 +187,7 @@ static int g_proc_regionfilename(int pid, uint64_t at, char *b, uint32_t n)
 static int unsupported(void) { return fail(ENOTSUP); }
 static int not_permitted(void) { return fail(EPERM); }
 /* Go calls these after fork() to work around a macOS problem. */
+/* The true answer: no tokens are ever given out here. */
 static int g_notify_is_valid_token(int t) { (void)t; return 0; }
 static void *g_xpc_date_create_from_current(void) { return calloc(1, 64); }
 

@@ -260,15 +260,25 @@ static int g_proc_pidpath(int pid, char *b, uint32_t n)
 static int g_proc_pidinfo(void) { errno = EPERM; return 0; }
 
 /* ---- IOKit: a Mac with no devices ---- */
-static void *g_IOServiceMatching(const char *name) { (void)name; return NULL; }
-static uint32_t g_IOServiceGetMatchingService(uint32_t port, void *match) { (void)port; (void)match; return 0; }
+#define NO_DEVICES "there are no Mac devices here, so none will be found"
+static void *g_IOServiceMatching(const char *name) { (void)name; STUB(NO_DEVICES); return NULL; }
+static uint32_t g_IOServiceGetMatchingService(uint32_t port, void *match)
+{
+	(void)port; (void)match;
+	STUB(NO_DEVICES);
+	return 0;
+}
 static int g_IOServiceGetMatchingServices(uint32_t port, void *match, uint32_t *iter)
 {
 	(void)port; (void)match;
+	STUB(NO_DEVICES);
 	*iter = 0;
 	return 0;
 }
-static int io_none(void) { return 0; }
+static uint32_t g_IOIteratorNext(uint32_t it) { (void)it; STUB(NO_DEVICES); return 0; }
+static int g_IOObjectRelease(uint32_t o) { (void)o; STUB(NO_DEVICES); return 0; }
+static int g_IOServiceClose(uint32_t c) { (void)c; STUB(NO_DEVICES); return 0; }
+static void *g_IORegistryEntryCreateCFProperty(void) { STUB(NO_DEVICES); return NULL; }
 static int io_unsupported(void) { return (int)0xe00002c7; }	/* kIOReturnUnsupported */
 static const uint32_t io_port;
 
@@ -278,8 +288,7 @@ const struct builtin sysinfo_builtins[] = {
 	N("_mach_vm_deallocate", g_vm_deallocate)
 	G(proc_pidpath) G(proc_pidinfo)
 	G(IOServiceMatching) G(IOServiceGetMatchingService) G(IOServiceGetMatchingServices)
-	N("_IOIteratorNext", io_none) N("_IOObjectRelease", io_none) N("_IOServiceClose", io_none)
-	N("_IORegistryEntryCreateCFProperty", io_none)
+	G(IOIteratorNext) G(IOObjectRelease) G(IOServiceClose) G(IORegistryEntryCreateCFProperty)
 	N("_IOServiceOpen", io_unsupported) N("_IOConnectCallStructMethod", io_unsupported)
 	N("_IOConnectCallMethod", io_unsupported)
 	N("_kIOMasterPortDefault", &io_port) N("_kIOMainPortDefault", &io_port)

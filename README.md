@@ -48,6 +48,9 @@ Missing functions don't stop a program from starting. PReV stops it, naming
 the function, if it calls one. `PREV_DEBUG=1` shows what the loader does, and
 `PREV_ROOT=DIR` makes it look for macOS libraries under `DIR` first.
 
+A few functions only pretend to work, because programs are fine without them. Each
+says so once on stderr; `PREV_WARN=0` hides that.
+
 ### Running Mac programs by name
 
 A Mac program started by another Mac program just works. For your shell and other

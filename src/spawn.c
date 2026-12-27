@@ -137,6 +137,7 @@ static void *g_dlopen(const char *path, int mode)
 	dlerr_set = true;
 	return NULL;
 }
+/* Not a stub: the only handle there is covers what stays loaded until the end. */
 static int g_dlclose(void *h) { (void)h; return 0; }
 static char *g_dlerror(void)
 {

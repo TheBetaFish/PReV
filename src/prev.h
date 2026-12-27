@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PREV_VERSION "0.4.0"
+#define PREV_VERSION "0.4"
 #define PREV_MAX_SEGS 32
 
 struct image;
@@ -58,6 +58,13 @@ struct image {
 /* util */
 void die(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
 void dbg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* Always shown, unless PREV_WARN=0: something the program asked for isn't happening. */
+void warn(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* The same, once per place in the code. */
+#define WARN_ONCE(...) do { static bool said; \
+	if (!__atomic_exchange_n(&said, true, __ATOMIC_RELAXED)) warn(__VA_ARGS__); } while (0)
+/* First line of any function that only pretends to work. "g_foo" is reported as "foo". */
+#define STUB(missing) WARN_ONCE("%s: %s", __func__ + (__func__[0] == 'g' && __func__[1] == '_' ? 2 : 0), missing)
 void *xcalloc(size_t n, size_t sz);
 char *xstrdup(const char *s);
 extern bool prev_debug, prev_checking;

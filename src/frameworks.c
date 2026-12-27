@@ -724,7 +724,11 @@ static int32_t g_SecTrustSetVerifyDate(struct cf *t, struct cf *date)
 	return 0;
 }
 /* Revocation isn't checked; macOS too carries on when it can't find out. */
-static int32_t g_SecTrustSetOCSPResponse(void) { return 0; }
+static int32_t g_SecTrustSetOCSPResponse(void)
+{
+	STUB("whether the certificate was revoked won't be checked");
+	return 0;
+}
 
 /* The keychain: there isn't one. */
 static int32_t g_SecKeychainCopyDomainDefault(int domain, void **out)
@@ -738,7 +742,11 @@ static int32_t g_SecKeychainFindGenericPassword(void) { return SEC_NOT_FOUND; }
 static int32_t g_SecKeychainAddGenericPassword(void) { return SEC_UNIMPLEMENTED; }
 static int32_t g_SecKeychainItemModifyAttributesAndData(void) { return SEC_UNIMPLEMENTED; }
 static int32_t g_SecKeychainItemDelete(void) { return SEC_UNIMPLEMENTED; }
-static int32_t g_SecKeychainItemFreeContent(void) { return 0; }
+static int32_t g_SecKeychainItemFreeContent(void)
+{
+	STUB("there is no keychain, so nothing to free");
+	return 0;
+}
 
 static int g_SecRandomCopyBytes(void *rng, size_t n, uint8_t *b)
 {
@@ -762,8 +770,18 @@ static int g_setupterm(const char *term, int fd, int *err)
 	return -1;
 }
 static int g_tigetnum(const char *cap) { (void)cap; return -2; }
-static void *g_set_curterm(void *t) { (void)t; return NULL; }
-static int g_del_curterm(void *t) { (void)t; return 0; }
+static void *g_set_curterm(void *t)
+{
+	(void)t;
+	STUB("terminal descriptions aren't supported");
+	return NULL;
+}
+static int g_del_curterm(void *t)
+{
+	(void)t;
+	STUB("terminal descriptions aren't supported");
+	return 0;
+}
 
 const struct builtin framework_builtins[] = {
 	G(CFRetain) G(CFRelease) G(CFEqual) G(CFGetTypeID) G(CFTimeZoneCopySystem)

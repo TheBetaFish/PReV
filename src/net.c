@@ -885,6 +885,8 @@ int net_iflist(int what, int only, void *old, size_t *len)
 	struct msgs m = { NULL, 0, 0 };
 	int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), r = 0;
 
+	if (what == 6)
+		WARN_ONCE("sysctl: the interface list leaves out multicast addresses");
 	if (g_getifaddrs(&all) < 0) {
 		if (s >= 0)
 			close(s);
