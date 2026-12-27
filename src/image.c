@@ -13,6 +13,7 @@
 
 struct image *images, *main_image;
 static struct image **images_tail = &images;
+static bool loading_done;
 
 static uint32_t be32(const uint8_t *p)
 {
@@ -196,6 +197,15 @@ static void parse_command(struct image *img, const struct load_command *lc)
 		}
 		break;
 	}
+	case LC_SYMTAB: {
+		const struct symtab_command *d = (const void *)lc;
+		need(img, lc, sizeof(*d));
+		img->syms = blob(img, d->symoff, (uint64_t)d->nsyms * sizeof(struct nlist_64));
+		img->strs = blob(img, d->stroff, d->strsize);
+		img->nsyms = d->nsyms;
+		img->strsize = d->strsize;
+		break;
+	}
 	case LC_MAIN:
 		need(img, lc, sizeof(struct entry_point_command));
 		img->entryoff = ((const struct entry_point_command *)lc)->entryoff;
@@ -257,6 +267,17 @@ static void map_segments(struct image *img)
 	}
 }
 
+bool image_has(const struct image *img, uint64_t vmaddr, uint64_t size)
+{
+	for (unsigned i = 0; i < img->nseg; i++) {
+		const struct segment *s = &img->seg[i];
+		if (vmaddr >= s->vmaddr && vmaddr - s->vmaddr <= s->vmsize &&
+		    size <= s->vmsize - (vmaddr - s->vmaddr))
+			return true;
+	}
+	return false;
+}
+
 void image_protect_all(void)
 {
 	for (struct image *img = images; img; img = img->next)
@@ -310,6 +331,44 @@ static struct image *try_open(char *path)
 	return img;
 }
 
+/*
+ * Libraries PReV ships as real macOS dylibs (see tools/build-runtime.sh).
+ * They sit next to prev in a build tree, or in ../lib/prev once installed.
+ */
+static struct image *open_runtime(const char *file)
+{
+	const char *env = getenv("PREV_RUNTIME");
+	char build[64], inst[64];
+	struct image *r;
+
+	snprintf(build, sizeof build, "runtime/%s", file);
+	snprintf(inst, sizeof inst, "../lib/prev/%s", file);
+	if (env && *env)
+		return try_open(join(NULL, env, file));
+	if ((r = try_open(join(prev_self, NULL, build))))
+		return r;
+	return try_open(join(prev_self, NULL, inst));
+}
+
+static struct image *unwind_image;
+
+/* On macOS the unwinder is part of libSystem; ours is loaded when first needed. */
+void *unwinder_symbol(const char *name)
+{
+	static bool tried;
+
+	if (strncmp(name, "__Unwind_", 9) && strncmp(name, "_unw_", 5) &&
+	    strncmp(name, "___register_frame", 17) && strncmp(name, "___deregister_frame", 19) &&
+	    strcmp(name, "___gcc_personality_v0"))
+		return NULL;
+	if (!tried && !loading_done) {
+		tried = true;
+		if (!(unwind_image = open_runtime("libunwind.dylib")))
+			dbg("runtime/libunwind.dylib not found");
+	}
+	return unwind_image ? image_export(unwind_image, name) : NULL;
+}
+
 static struct image *find_dylib(struct image *img, const char *name)
 {
 	struct image *r;
@@ -330,6 +389,8 @@ static struct image *find_dylib(struct image *img, const char *name)
 	if (name[0] == '/' && root && *root &&
 	    (r = try_open(join(NULL, root, name + 1))))
 		return r;
+	if (!strcmp(name, "/usr/lib/libc++.1.dylib") || !strcmp(name, "/usr/lib/libc++abi.dylib"))
+		return open_runtime("libc++.1.dylib");	/* holds both */
 	return try_open(expand(img, name));
 }
 
@@ -377,8 +438,10 @@ struct image *image_load_main(const char *path)
 		die("%s: no LC_MAIN entry point (static or pre-10.8 binary); not supported", path);
 	if (img->entryoff >= img->vmhi - img->vmbase)
 		die("%s: entry point outside the image", path);
+	/* Binding can append the unwinder to the list; it then gets its turn too. */
 	for (img = images; img; img = img->next)
 		image_fixup(img);
+	loading_done = true;
 	for (img = images; img; img = img->next)
 		tlv_setup(img);
 	return main_image;
@@ -487,7 +550,7 @@ static void run_init_sections(struct image *img, const struct load_command *lc)
 		uint32_t type = s->flags & SECTION_TYPE;
 		if (type != S_MOD_INIT_FUNC_POINTERS && type != S_INIT_FUNC_OFFSETS)
 			continue;
-		if (s->addr < img->vmlo || s->addr > img->vmhi || s->size > img->vmhi - s->addr)
+		if (!image_has(img, s->addr, s->size))
 			die("%s: malformed initialiser section", img->path);
 		void *a = image_addr(img, s->addr);
 		if (type == S_MOD_INIT_FUNC_POINTERS)
@@ -514,7 +577,49 @@ static void init_image(struct image *img)
 void image_run_inits(struct image *img, int argc, char **argv, char **envp, char **apple)
 {
 	ia.argc = argc; ia.argv = argv; ia.envp = envp; ia.apple = apple;
+	if (unwind_image)
+		init_image(unwind_image);
 	init_image(img);
+}
+
+void *image_section(struct image *img, const char *seg, const char *sect, uintptr_t *size)
+{
+	const struct mach_header_64 *mh = (const void *)img->file;
+	const uint8_t *p = (const uint8_t *)(mh + 1);
+
+	*size = 0;
+	for (uint32_t i = 0; i < mh->ncmds; i++) {	/* validated when loaded */
+		const struct segment_command_64 *g = (const void *)p;
+		p += g->cmdsize;
+		if (g->cmd != LC_SEGMENT_64 || strncmp(g->segname, seg, 16))
+			continue;
+		const struct section_64 *s = (const void *)(g + 1);
+		for (uint32_t j = 0; j < g->nsects; j++, s++) {
+			if (strncmp(s->sectname, sect, 16) || !image_has(img, s->addr, s->size))
+				continue;
+			*size = s->size;
+			return image_addr(img, s->addr);
+		}
+	}
+	return NULL;
+}
+
+const char *image_nearest_symbol(struct image *img, uint64_t vmaddr, uint64_t *at)
+{
+	const char *best = NULL;
+	for (uint32_t i = 0; i < img->nsyms; i++) {
+		struct nlist_64 n;
+		memcpy(&n, (const uint8_t *)img->syms + i * sizeof n, sizeof n);
+		if ((n.type & N_STAB) || (n.type & N_TYPE) != N_SECT || n.value > vmaddr ||
+		    (best && n.value < *at) || n.strx >= img->strsize)
+			continue;
+		const char *s = img->strs + n.strx;
+		if (*s && memchr(s, 0, img->strsize - n.strx)) {
+			best = s;
+			*at = n.value;
+		}
+	}
+	return best;
 }
 
 /* Does any executable segment contain a `syscall` instruction? False positives are fine. */

@@ -20,6 +20,7 @@
 
 #define LC_REQ_DYLD		0x80000000u
 #define LC_SEGMENT_64		0x19
+#define LC_SYMTAB		0x2
 #define LC_UNIXTHREAD		0x5
 #define LC_LOAD_DYLIB		0xc
 #define LC_ID_DYLIB		0xd
@@ -60,6 +61,11 @@ struct section_64 {
 	uint32_t offset, align, reloff, nreloc, flags;
 	uint32_t reserved1, reserved2, reserved3;
 };
+struct symtab_command { uint32_t cmd, cmdsize, symoff, nsyms, stroff, strsize; };
+struct nlist_64 { uint32_t strx; uint8_t type, sect; uint16_t desc; uint64_t value; };
+#define N_STAB	0xe0
+#define N_TYPE	0x0e
+#define N_SECT	0x0e
 struct dylib_command {
 	uint32_t cmd, cmdsize, name_off, timestamp, cur_version, compat_version;
 };

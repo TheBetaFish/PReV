@@ -50,8 +50,7 @@ void tlv_setup(struct image *img)
 				uint32_t t = s->flags & SECTION_TYPE;
 				if (t < S_THREAD_LOCAL_REGULAR || t > S_THREAD_LOCAL_VARIABLES)
 					continue;
-				if (s->addr < img->vmlo || s->addr > img->vmhi ||
-				    s->size > img->vmhi - s->addr)
+				if (!image_has(img, s->addr, s->size))
 					die("%s: malformed thread-local section", img->path);
 				if (pass == 0 && t != S_THREAD_LOCAL_VARIABLES) {
 					if (s->addr < lo)
@@ -72,6 +71,8 @@ void tlv_setup(struct image *img)
 		if (pass == 0) {
 			if (hi == 0)
 				return;
+			if (!image_has(img, lo, hi - lo))
+				die("%s: malformed thread-local sections", img->path);
 			img->tls_memsz = hi - lo;
 			img->tls_filesz = fhi > lo ? fhi - lo : 0;
 			img->tls_init = image_addr(img, lo);

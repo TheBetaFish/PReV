@@ -99,8 +99,9 @@ int g_sysctlbyname(const char *name, void *old, size_t *oldlen, const void *new,
 
 struct builtin { const char *name; void *addr; };
 extern const struct builtin posix_builtins[], thread_builtins[], libc_builtins[],
-    spawn_builtins[];
+    spawn_builtins[], locale_builtins[], runtime_builtins[], framework_builtins[];
 void libc_init(void);
+int maskrune(int32_t c, unsigned long f);	/* in the current locale */
 
 /* Table entries: F passes a host function straight through, G names a shim. */
 #define F(n)	{ "_" #n, (void *)n },

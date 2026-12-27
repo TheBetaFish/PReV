@@ -25,7 +25,7 @@ bad() { fail=$((fail + 1)); echo "FAIL  $1"; [ -z "$2" ] || echo "$2" | sed 's/^
 expect() {
 	name=$1 want=$2 text=$3
 	shift 3
-	got=$("$@" 2>&1 </dev/null); st=$?
+	{ got=$("$@" 2>&1 </dev/null); st=$?; } 2>/dev/null	# hides "Aborted"
 	if [ $st = "$want" ] && [ "$got" = "$text" ]; then ok "$name"
 	else bad "$name" "exit $st, wanted $want
 $got"; fi
@@ -61,6 +61,10 @@ suite() {	# suite LABEL linker-args...
 	link "$d/usedylib.o" "$d/lib/libfoo.dylib" $rp -o "$d/usedylib" || exit 1
 	link "$d/missing.o" $und -o "$d/missing" || exit 1
 
+	# Zig would link its own static libc++; use the dylib, as Apple's tools do.
+	$ZIG c++ -target x86_64-macos.11.0 -std=c++20 -O1 -w -c cases/cxx.cpp -o "$d/cxx.o" || exit 1
+	link "$d/cxx.o" ../runtime/libc++.1.dylib -o "$d/cxx" || exit 1
+
 	expect "$label start" 7 "hello 42 3.14 1.500000
 bye" env PREV_TEST=yes "$PREV" "$d/start" one "two words"
 	for t in files signals threads text rawsys spawn; do
@@ -71,22 +75,37 @@ main init
 ok" "$PREV" "$d/usedylib"
 	expect "$label missing" 127 "before
 prev: the program called _prev_test_absent, which PReV does not implement yet" "$PREV" "$d/missing"
+	expect "$label cxx" 0 "ok
+static destroyed" "$PREV" "$d/cxx"
+	expect "$label uncaught" 134 "libc++abi: terminating due to uncaught exception of type Oops: oops" \
+	    "$PREV" "$d/cxx" throw
 	expect "$label --check" 1 "missing symbol   _prev_test_absent" "$PREV" --check "$d/missing"
 }
 
-suite zig
-if [ -n "$LLD" ]; then
-	suite dyldinfo -no_fixup_chains
-	suite chained -fixup_chains
-else
-	echo "skip  lld suites: ld64.lld not found"
-fi
+# The suites are independent, so run them side by side.
+labels=zig
+[ -n "$LLD" ] && labels="zig dyldinfo chained" || echo "skip  lld suites: ld64.lld not found"
+for l in $labels; do
+	case $l in
+	zig) flag= ;;
+	dyldinfo) flag=-no_fixup_chains ;;
+	chained) flag=-fixup_chains ;;
+	esac
+	(suite $l $flag; echo "$pass $fail" > "$OUT/$l.count") > "$OUT/$l.log" 2>&1 &
+done
+wait
+for l in $labels; do
+	cat "$OUT/$l.log"
+	if [ -f "$OUT/$l.count" ]; then read -r p f < "$OUT/$l.count"
+	else p=0 f=1; echo "FAIL  $l suite did not finish"; fi
+	pass=$((pass + p)) fail=$((fail + f))
+done
 
 expect "not mach-o" 127 "prev: $PWD/run.sh: not a Mach-O file" "$PREV" "$PWD/run.sh"
 
 # Damaged files must be refused or load, but never crash the loader.
 if command -v python3 >/dev/null; then
-	r=$(python3 fuzz.py "$PREV" "$OUT"/*/start "$OUT"/*/lib/libfoo.dylib "$OUT"/*/usedylib 2>&1) && ok "fuzz ($r)" || bad fuzz "$r"
+	r=$(python3 fuzz.py "$PREV" "$OUT"/*/start "$OUT"/*/cxx "$OUT"/*/usedylib 2>&1) && ok "fuzz ($r)" || bad fuzz "$r"
 fi
 
 echo "$pass passed, $fail failed"

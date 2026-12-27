@@ -1,7 +1,7 @@
 """Corrupt Mach-O files at random and require `prev --check` never to crash."""
 import os, random, subprocess, sys, tempfile
 
-prev, files = sys.argv[1], [f for f in sys.argv[2:] if not f.endswith(".dylib")]
+prev, files = sys.argv[1], sys.argv[2:]
 rng = random.Random(int(os.environ.get("SEED", "1")))
 runs = int(os.environ.get("RUNS", "1500"))
 bad = 0

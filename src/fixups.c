@@ -96,6 +96,10 @@ static uint64_t resolve(struct image *img, int64_t ordinal, const char *name, bo
 		return (uint64_t)(uintptr_t)a;
 	if (weak)
 		return 0;
+	/* Frameworks export much data, which a stub can't stand in for. */
+	if (ordinal > 0 && framework_partial(img->dep[ordinal - 1].name) && !prev_checking)
+		die("%s needs %s from %s, which PReV does not provide", img->path, name,
+		    img->dep[ordinal - 1].name);
 
 	for (struct missing *m = missing; m; m = m->next)
 		if (!strcmp(m->name, name))

@@ -157,7 +157,7 @@ static uint32_t wide_mask(wint_t c)
 	    (iswspace(c) ? CT_S : 0) | (iswupper(c) ? CT_U : 0) | (iswxdigit(c) ? CT_X : 0) |
 	    (iswblank(c) ? CT_B : 0) | (iswprint(c) ? CT_R : 0);
 }
-static int g___maskrune(int32_t c, unsigned long f)
+int maskrune(int32_t c, unsigned long f)
 {
 	if (c < 0)
 		return 0;
@@ -424,7 +424,7 @@ const struct builtin libc_builtins[] = {
 	F(mbsrtowcs) F(mbstowcs) F(mbtowc) F(wcrtomb) F(wcscat) F(wcschr) F(wcscmp) F(wcscpy)
 	F(wcslen) F(wcsncmp) F(wcsncpy) F(wcsrchr) F(wcsrtombs) F(wcstol) F(wcstombs) F(wcswidth)
 	F(wctob) F(wctomb) F(wcwidth) F(wmemchr) F(wmemcmp) F(wmemcpy) F(wmemmove) F(wmemset)
-	G(__maskrune) G(__tolower) G(__toupper) G(__mb_cur_max) G(setlocale) G(nl_langinfo)
+	N("___maskrune", maskrune) G(__tolower) G(__toupper) G(__mb_cur_max) G(setlocale) G(nl_langinfo)
 	N("__DefaultRuneLocale", &rune) N("__CurrentRuneLocale", &current_rune)
 	/* time */
 	F(asctime) F(asctime_r) F(ctime) F(ctime_r) F(difftime) F(gmtime) F(gmtime_r)
@@ -436,7 +436,7 @@ const struct builtin libc_builtins[] = {
 	M(llround) M(log) M(log10) M(log1p) M(log2) M(logb) M(lrint) M(lround) M(modf)
 	M(nearbyint) M(nextafter) M(nexttoward) M(pow) M(remainder) M(remquo) M(rint) M(round)
 	M(scalbln) M(scalbn) M(sin) M(sinh) M(sqrt) M(tan) M(tanh) M(tgamma) M(trunc)
-	F(j0) F(j1) F(jn) F(y0) F(y1) F(yn) F(scalb) F(lgamma_r) F(nan)
+	F(j0) F(j1) F(jn) F(y0) F(y1) F(yn) F(scalb) F(lgamma_r) F(nan) F(nanf)
 	G(__sincos_stret) G(__sincosf_stret) G(__exp10) G(__exp10f) G(__isnand) G(__isinfd)
 	G(__fpclassifyd) G(__fpclassifyf) G(__signbitd)
 	{ NULL, NULL }

@@ -3,15 +3,16 @@
 PReV runs macOS command-line programs on Linux and bryairBSD (FreeBSD). It is
 to Mach-O roughly what Wine is to PE: the program's own x86-64 code runs
 directly on the CPU, and PReV supplies the loader and the system library it
-expects. There is no emulation and no Apple code.
+expects. There is no emulation and no Apple code; the C++ library is LLVM's.
 
     make
     ./prev path/to/macos-program args...
 
 ## Status
 
-Version 0.1. Works for plain C and many Rust command-line programs. The official
-macOS builds of `jq` 1.7.1 and `ripgrep` 14.1.1 run on Linux.
+Version 0.2. Works for many C, C++ and Rust command-line programs. These official
+macOS builds run on Linux: `jq` 1.7.1, `ninja` 1.12.1, `protoc` 29.3,
+`clang-format` 18.1.8, `ripgrep` 14.1.1, `fd` 10.2.0 and `hyperfine` 1.18.0.
 
 | Area | State |
 | --- | --- |
@@ -21,9 +22,9 @@ macOS builds of `jq` 1.7.1 and `ripgrep` 14.1.1 run on Linux.
 | libSystem: files, processes, signals, pthreads, stdio, strings, maths | Broad subset (`prev --symbols`) |
 | Raw `syscall` instructions | About 50 common calls |
 | Networking, `termios`, `kqueue`, most of Mach and libdispatch, `dlopen` of files | Missing |
-| C++ (`libc++`), exceptions, Rust unwinding | Missing |
+| C++: `libc++`, exceptions, RTTI, threads, `std::filesystem`; Rust panics | Works |
 | Go programs (`LC_UNIXTHREAD`) | Missing |
-| Objective-C, CoreFoundation, AppKit and other frameworks | Missing |
+| Objective-C, AppKit and other frameworks | Missing, apart from a few functions common in command-line tools |
 | arm64-only programs | Out of scope for now: would need an arm64 host or an emulator |
 
 To see what a program needs that PReV lacks:
@@ -44,15 +45,30 @@ PReV is not a sandbox. A Mac program run with it can do anything you can.
    whose types agree everywhere (`strlen`, `printf`, `sin`) go straight to the
    host's libc.
 3. Where they disagree there is a shim: `posix.c`, `thread.c`, `libc.c` and
-   `spawn.c`. `darwin.h` describes the Darwin side and `translate.c` converts
+   `spawn.c`, `locale.c` and `runtime.c`. `darwin.h` describes the Darwin side and `translate.c` converts
    errno values, signals, flags and `struct stat`.
 4. `trap.c` handles programs that make system calls directly. On Linux a
    seccomp filter turns Darwin call numbers into `SIGSYS`; FreeBSD kernels
    already send `SIGSYS` for them.
 
+5. C++ programs get a real macOS `libc++.1.dylib`, and anything that unwinds
+   the stack gets `libunwind.dylib`. The host's own C++ library wouldn't do:
+   its mutexes, locales and stream positions are laid out differently.
+
 To add a function, write it in the matching file and list it in the table at
 the end: `F(name)` passes the host's through, `G(name)` uses `g_name`. Use `F`
 only if every argument type and constant is the same on Darwin.
+
+## The C++ runtime
+
+`runtime/` holds LLVM's libc++, libc++abi and libunwind, compiled for macOS.
+They are checked in so that building PReV needs only a C compiler. To rebuild
+them from the sources that come with Zig:
+
+    ZIG="python3 -m ziglang" tools/build-runtime.sh
+
+`prev` finds them next to itself in `runtime/`, in `../lib/prev` after
+`make install`, or in `$PREV_RUNTIME`.
 
 ## bryairBSD kernel patch
 
@@ -75,4 +91,6 @@ With `ld64.lld` installed they also cover chained fixups.
 ## License
 
 [BSD Zero Clause](LICENSE) (0BSD): do what you like with it, no attribution
-needed. The kernel patch modifies FreeBSD's code, which keeps its own license.
+needed. Two parts come from elsewhere: the files in `runtime/` are LLVM's, under
+the [Apache License 2.0 with LLVM exceptions](runtime/LICENSE.TXT), and the kernel
+patch modifies FreeBSD's code, which keeps its own license.

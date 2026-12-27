@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PREV_VERSION "0.1.0"
+#define PREV_VERSION "0.2.0"
 #define PREV_MAX_SEGS 32
 
 struct image;
@@ -41,6 +41,9 @@ struct image {
 	const uint8_t *info, *chained;	/* struct dyld_info_command; fixups blob */
 	uint64_t chainedsize;
 	uint64_t entryoff;
+	const void *syms;		/* struct nlist_64 */
+	uint32_t nsyms, strsize;
+	const char *strs;
 	bool has_main, inited;
 	/* thread-local storage template */
 	uint8_t *tls_init;
@@ -60,9 +63,15 @@ extern unsigned prev_missing_count;
 extern struct image *images, *main_image;
 struct image *image_load_main(const char *path);
 void image_protect_all(void);
+/* Is this whole range inside one mapped segment? There are gaps between them. */
+bool image_has(const struct image *img, uint64_t vmaddr, uint64_t size);
 void image_run_inits(struct image *img, int argc, char **argv, char **envp, char **apple);
 void *image_export(struct image *img, const char *name);
+void *unwinder_symbol(const char *name);
 bool image_needs_trap(void);
+/* A section's address and size in memory, or NULL */
+void *image_section(struct image *img, const char *seg, const char *sect, uintptr_t *size);
+const char *image_nearest_symbol(struct image *img, uint64_t vmaddr, uint64_t *at);
 static inline void *image_addr(const struct image *img, uint64_t vmaddr)
 {
 	return (void *)(uintptr_t)(vmaddr + (uint64_t)img->slide);
@@ -83,6 +92,7 @@ void builtin_init(void);
 bool builtin_dylib(const char *install_name);
 void *builtin_symbol(const char *name);
 void builtin_list(void);
+bool framework_partial(const char *install_name);	/* only some of it is here */
 
 /* set by main.c, read by the libSystem shims */
 extern int guest_argc;

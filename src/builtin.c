@@ -24,7 +24,7 @@ void builtin_init(void)
 		{ NULL, NULL }
 	};
 	const struct builtin *src[] = { core, posix_builtins, thread_builtins, libc_builtins,
-	    spawn_builtins };
+	    spawn_builtins, locale_builtins, runtime_builtins, framework_builtins };
 
 	for (int pass = 0; pass < 2; pass++) {
 		count = 0;
@@ -47,7 +47,7 @@ bool builtin_dylib(const char *n)
 	for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
 		if (!strcmp(n, names[i]))
 			return true;
-	return !strncmp(n, "/usr/lib/system/", 16);
+	return !strncmp(n, "/usr/lib/system/", 16) || framework_partial(n);
 }
 
 static void *find(const char *name)
@@ -67,6 +67,8 @@ void *builtin_symbol(const char *name)
 	void *r = find(name);
 	char b[128];
 
+	if (!r && (r = unwinder_symbol(name)))
+		return r;
 	if (r || !d || d == name || (size_t)(d - name) >= sizeof b)
 		return r;
 	for (size_t i = 0; i < sizeof suffix / sizeof suffix[0]; i++)
