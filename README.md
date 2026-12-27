@@ -71,3 +71,8 @@ Zig, so they check PReV's idea of the ABI against the true one.
     make check ZIG="python3 -m ziglang"
 
 With `ld64.lld` installed they also cover chained fixups.
+
+## License
+
+[BSD Zero Clause](LICENSE) (0BSD): do what you like with it, no attribution
+needed. The kernel patch modifies FreeBSD's code, which keeps its own license.
