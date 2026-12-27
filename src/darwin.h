@@ -97,9 +97,44 @@ int g_execve(const char *path, char *const argv[], char *const envp[]);
 pid_t g_wait4(pid_t pid, int *st, int opt, void *ru);
 int g_sysctlbyname(const char *name, void *old, size_t *oldlen, const void *new, size_t newlen);
 
+char *runtime_file(const char *file);	/* image.c */
+
+int g_access(const char *p, int mode);
+
+/* net.c, kqueue.c, tty.c */
+struct iovec;
+struct d_msghdr;
+struct d_termios;
+ssize_t g_write(int fd, const void *b, size_t n);
+ssize_t g_writev(int fd, const struct iovec *v, int n);
+int g_close(int fd);
+int g_dup(int fd);
+int g_dup2(int a, int b);
+int g_socket(int af, int type, int proto);
+int g_socketpair(int af, int type, int proto, int sv[2]);
+int g_bind(int fd, const void *a, uint32_t len);
+int g_connect(int fd, const void *a, uint32_t len);
+int g_accept(int fd, void *a, uint32_t *len);
+int g_getsockname(int fd, void *a, uint32_t *len);
+int g_getpeername(int fd, void *a, uint32_t *len);
+ssize_t g_sendto(int fd, const void *b, size_t n, int fl, const void *a, uint32_t len);
+ssize_t g_recvfrom(int fd, void *b, size_t n, int fl, void *a, uint32_t *len);
+ssize_t g_sendmsg(int fd, const struct d_msghdr *d, int fl);
+ssize_t g_recvmsg(int fd, struct d_msghdr *d, int fl);
+int g_setsockopt(int fd, int level, int opt, const void *v, uint32_t len);
+int g_getsockopt(int fd, int level, int opt, void *v, uint32_t *len);
+int g_kqueue(void);
+int g_kevent(int kq, const void *in, int nin, void *out, int nout, const struct timespec *ts);
+void kqueue_forget(int fd);	/* call before closing a descriptor */
+void kqueue_dup(int fd, int copy);
+void fd_copied(int fd, int copy);	/* call after duplicating one */
+int g_tcgetattr(int fd, struct d_termios *d);
+int g_tcsetattr(int fd, int when, const struct d_termios *d);
+
 struct builtin { const char *name; void *addr; };
 extern const struct builtin posix_builtins[], thread_builtins[], libc_builtins[],
-    spawn_builtins[], locale_builtins[], runtime_builtins[], framework_builtins[];
+    spawn_builtins[], locale_builtins[], runtime_builtins[], framework_builtins[],
+    net_builtins[], kqueue_builtins[], tty_builtins[];
 void libc_init(void);
 int maskrune(int32_t c, unsigned long f);	/* in the current locale */
 

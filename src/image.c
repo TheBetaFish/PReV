@@ -335,19 +335,25 @@ static struct image *try_open(char *path)
  * Libraries PReV ships as real macOS dylibs (see tools/build-runtime.sh).
  * They sit next to prev in a build tree, or in ../lib/prev once installed.
  */
-static struct image *open_runtime(const char *file)
+/* Path of a file that comes with PReV, or NULL. The caller frees it. */
+char *runtime_file(const char *file)
 {
 	const char *env = getenv("PREV_RUNTIME");
-	char build[64], inst[64];
-	struct image *r;
+	const char *rel[] = { "runtime/%s", "../lib/prev/%s" };
+	char b[64];
 
-	snprintf(build, sizeof build, "runtime/%s", file);
-	snprintf(inst, sizeof inst, "../lib/prev/%s", file);
-	if (env && *env)
-		return try_open(join(NULL, env, file));
-	if ((r = try_open(join(prev_self, NULL, build))))
-		return r;
-	return try_open(join(prev_self, NULL, inst));
+	for (int i = 0; i < 2; i++) {
+		snprintf(b, sizeof b, rel[i], file);
+		char *p = env && *env ? join(NULL, env, file) : join(prev_self, NULL, b);
+		if (p && !access(p, R_OK))
+			return p;
+		free(p);
+	}
+	return NULL;
+}
+static struct image *open_runtime(const char *file)
+{
+	return try_open(runtime_file(file));
 }
 
 static struct image *unwind_image;

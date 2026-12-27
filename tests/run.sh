@@ -55,7 +55,7 @@ suite() {	# suite LABEL linker-args...
 		link -dylib -install_name @rpath/libfoo.dylib "$d/libfoo.o" -o "$d/lib/libfoo.dylib" || exit 1
 		rp="-rpath @executable_path/lib" und="-undefined dynamic_lookup"
 	fi
-	for t in start files signals threads text rawsys spawn; do
+	for t in start files signals threads text rawsys spawn net context apple; do
 		link "$d/$t.o" -o "$d/$t" || exit 1
 	done
 	link "$d/usedylib.o" "$d/lib/libfoo.dylib" $rp -o "$d/usedylib" || exit 1
@@ -67,7 +67,7 @@ suite() {	# suite LABEL linker-args...
 
 	expect "$label start" 7 "hello 42 3.14 1.500000
 bye" env PREV_TEST=yes "$PREV" "$d/start" one "two words"
-	for t in files signals threads text rawsys spawn; do
+	for t in files signals threads text rawsys spawn net context apple; do
 		expect "$label $t" 0 ok "$PREV" "$d/$t"
 	done
 	expect "$label usedylib" 0 "libfoo init

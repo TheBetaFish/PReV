@@ -114,4 +114,64 @@ g_longjmp:
 	movq	48(%rdi), %rsp
 	jmpq	*56(%rdi)
 
+/*
+ * getcontext family. Darwin's ucontext_t keeps the signal mask at 4, the stack
+ * at 8 and the link at 32; registers go in the machine part, from 56 on.
+ */
+	.macro	SAVE_CTX
+	movq	%rbx, 56(%rdi)
+	movq	%rbp, 64(%rdi)
+	movq	%r12, 72(%rdi)
+	movq	%r13, 80(%rdi)
+	movq	%r14, 88(%rdi)
+	movq	%r15, 96(%rdi)
+	leaq	8(%rsp), %rax
+	movq	%rax, 104(%rdi)
+	movq	(%rsp), %rax
+	movq	%rax, 112(%rdi)
+	stmxcsr	120(%rdi)
+	fnstcw	124(%rdi)
+	.endm
+	.globl	g_getcontext, g_setcontext, g_swapcontext, prev_context_start
+	.hidden	g_getcontext, g_setcontext, g_swapcontext, prev_context_start
+	.type	g_getcontext, @function
+	.type	g_setcontext, @function
+	.type	g_swapcontext, @function
+	.type	prev_context_start, @function
+g_getcontext:
+	SAVE_CTX
+	jmp	prev_context_save_mask
+g_swapcontext:
+	SAVE_CTX
+	pushq	%rsi
+	call	prev_context_save_mask
+	popq	%rdi
+g_setcontext:
+	pushq	%rdi
+	call	prev_context_load_mask
+	popq	%rdi
+	movq	56(%rdi), %rbx
+	movq	64(%rdi), %rbp
+	movq	72(%rdi), %r12
+	movq	80(%rdi), %r13
+	movq	88(%rdi), %r14
+	movq	96(%rdi), %r15
+	movq	104(%rdi), %rsp
+	ldmxcsr	120(%rdi)
+	fldcw	124(%rdi)
+	xorl	%eax, %eax
+	jmpq	*112(%rdi)
+/* r12 = function, r13 = context, rsp -> six register arguments. */
+prev_context_start:
+	popq	%rdi
+	popq	%rsi
+	popq	%rdx
+	popq	%rcx
+	popq	%r8
+	popq	%r9
+	call	*%r12
+	movq	%r13, %rdi
+	call	prev_context_done
+	ud2
+
 	.section .note.GNU-stack,"",@progbits

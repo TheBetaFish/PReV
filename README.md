@@ -10,9 +10,11 @@ expects. There is no emulation and no Apple code; the C++ library is LLVM's.
 
 ## Status
 
-Version 0.2. Works for many C, C++ and Rust command-line programs. These official
+Version 0.3. Works for many C, C++ and Rust command-line programs. These official
 macOS builds run on Linux: `jq` 1.7.1, `ninja` 1.12.1, `protoc` 29.3,
-`clang-format` 18.1.8, `ripgrep` 14.1.1, `fd` 10.2.0 and `hyperfine` 1.18.0.
+`clang-format` 18.1.8, `ripgrep` 14.1.1, `fd` 10.2.0, `hyperfine` 1.18.0, `uv`
+0.14.0, `oha` 1.8.0, `miniserve` 0.29.0, `dufs` 0.43.0 and the
+[static-curl](https://github.com/stunnel/static-curl) build of `curl` 8.11.0.
 
 | Area | State |
 | --- | --- |
@@ -20,8 +22,12 @@ macOS builds run on Linux: `jq` 1.7.1, `ninja` 1.12.1, `protoc` 29.3,
 | bryairBSD / FreeBSD amd64 | Compiles against the bryairBSD tree; **not yet run there** |
 | Mach-O: universal files, dylibs, `@rpath`, both fixup formats, TLS, initialisers | Works |
 | libSystem: files, processes, signals, pthreads, stdio, strings, maths | Broad subset (`prev --symbols`) |
-| Raw `syscall` instructions | About 50 common calls |
-| Networking, `termios`, `kqueue`, most of Mach and libdispatch, `dlopen` of files | Missing |
+| Networking: TCP, UDP, Unix sockets, name lookup, `kqueue` | Works. IPv6 is written, but only its address handling has been tested |
+| HTTPS | Works for programs that bring their own TLS (OpenSSL, rustls), as most do |
+| HTTPS through Apple's Secure Transport, or asking macOS to check certificates | Missing: such connections are refused, never trusted unchecked |
+| Terminal settings (`termios`) | Works |
+| `kqueue` signal events, most of Mach and libdispatch, `dlopen` of files | Missing |
+| Raw `syscall` instructions | About 70 common calls |
 | C++: `libc++`, exceptions, RTTI, threads, `std::filesystem`; Rust panics | Works |
 | Go programs (`LC_UNIXTHREAD`) | Missing |
 | Objective-C, AppKit and other frameworks | Missing, apart from a few functions common in command-line tools |
@@ -44,16 +50,20 @@ PReV is not a sandbox. A Mac program run with it can do anything you can.
 2. macOS, Linux and FreeBSD share the x86-64 calling convention, so functions
    whose types agree everywhere (`strlen`, `printf`, `sin`) go straight to the
    host's libc.
-3. Where they disagree there is a shim: `posix.c`, `thread.c`, `libc.c` and
-   `spawn.c`, `locale.c` and `runtime.c`. `darwin.h` describes the Darwin side and `translate.c` converts
-   errno values, signals, flags and `struct stat`.
+3. Where they disagree there is a shim: `posix.c`, `thread.c`, `libc.c`, `net.c`,
+   `tty.c`, `spawn.c`, `locale.c` and `runtime.c`. `darwin.h` describes the Darwin
+   side and `translate.c` converts errno values, signals, flags and `struct stat`.
 4. `trap.c` handles programs that make system calls directly. On Linux a
    seccomp filter turns Darwin call numbers into `SIGSYS`; FreeBSD kernels
    already send `SIGSYS` for them.
-
 5. C++ programs get a real macOS `libc++.1.dylib`, and anything that unwinds
    the stack gets `libunwind.dylib`. The host's own C++ library wouldn't do:
    its mutexes, locales and stream positions are laid out differently.
+6. `kqueue.c` builds `kqueue` out of `epoll`, `timerfd`, `inotify` and friends on
+   Linux. FreeBSD has the real one.
+7. `frameworks.c` has basic CoreFoundation values and the few SystemConfiguration
+   and Security calls that command-line programs share. The trusted root
+   certificates it reports are the host's.
 
 To add a function, write it in the matching file and list it in the table at
 the end: `F(name)` passes the host's through, `G(name)` uses `g_name`. Use `F`

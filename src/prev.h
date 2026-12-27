@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PREV_VERSION "0.2.0"
+#define PREV_VERSION "0.3.0"
 #define PREV_MAX_SEGS 32
 
 struct image;

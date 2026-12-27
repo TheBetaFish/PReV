@@ -36,9 +36,24 @@ static int fail(int e) { errno = e; return -1; }
 
 /* ---- files ---- */
 
+/* The file every Mac has that says which macOS it runs; we bring our own. */
+static const char *real_path(const char *p)
+{
+	static const char name[] = "/System/Library/CoreServices/SystemVersion.plist";
+	static char *ours;
+	char *f, *none = NULL;
+
+	if (!p || p[0] != '/' || p[1] != 'S' || strcmp(p, name) || !access(name, F_OK))
+		return p;
+	if (!__atomic_load_n(&ours, __ATOMIC_ACQUIRE) && (f = runtime_file("SystemVersion.plist")) &&
+	    !__atomic_compare_exchange_n(&ours, &none, f, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+		free(f);
+	return ours ? ours : p;
+}
+
 int g_open_mode(const char *path, int flags, int mode)
 {
-	return open(path, oflags_to_host(flags), (mode_t)(mode & 07777));
+	return open(real_path(path), oflags_to_host(flags), (mode_t)(mode & 07777));
 }
 static int g_open(const char *path, int flags, ...)
 {
@@ -61,7 +76,7 @@ static int atflags(int d)
 }
 int g_openat_mode(int dir, const char *path, int flags, int mode)
 {
-	return openat(dirfd_h(dir), path, oflags_to_host(flags), (mode_t)(mode & 07777));
+	return openat(dirfd_h(dir), real_path(path), oflags_to_host(flags), (mode_t)(mode & 07777));
 }
 static int g_openat(int dir, const char *path, int flags, ...)
 {
@@ -94,12 +109,13 @@ static int g_mkdir(const char *p, uint16_t m) { return mkdir(p, m); }
 static int g_chmod(const char *p, uint16_t m) { return chmod(p, m); }
 static int g_fchmod(int fd, uint16_t m) { return fchmod(fd, m); }
 static uint16_t g_umask(uint16_t m) { return (uint16_t)umask(m); }
+int g_access(const char *p, int m) { return access(real_path(p), m); }
 static int g_mkfifo(const char *p, uint16_t m) { return mkfifo(p, m); }
 
 int g_stat(const char *p, struct d_stat *d)
 {
 	struct stat h;
-	int r = stat(p, &h);
+	int r = stat(real_path(p), &h);
 	if (!r)
 		stat_to_darwin(&h, d);
 	return r;
@@ -107,7 +123,7 @@ int g_stat(const char *p, struct d_stat *d)
 int g_lstat(const char *p, struct d_stat *d)
 {
 	struct stat h;
-	int r = lstat(p, &h);
+	int r = lstat(real_path(p), &h);
 	if (!r)
 		stat_to_darwin(&h, d);
 	return r;
@@ -123,7 +139,7 @@ int g_fstat(int fd, struct d_stat *d)
 int g_fstatat(int dir, const char *p, struct d_stat *d, int flags)
 {
 	struct stat h;
-	int r = fstatat(dirfd_h(dir), p, &h, atflags(flags));
+	int r = fstatat(dirfd_h(dir), real_path(p), &h, atflags(flags));
 	if (!r)
 		stat_to_darwin(&h, d);
 	return r;
@@ -162,7 +178,11 @@ int g_fcntl_arg(int fd, int cmd, long arg)
 {
 	int r;
 	switch (cmd) {
-	case 0: return fcntl(fd, F_DUPFD, (int)arg);
+	case 0: case 67:
+		r = fcntl(fd, cmd ? F_DUPFD_CLOEXEC : F_DUPFD, (int)arg);
+		if (r >= 0)
+			fd_copied(fd, r);
+		return r;
 	case 1: return fcntl(fd, F_GETFD);
 	case 2: return fcntl(fd, F_SETFD, (int)arg);
 	case 3: r = fcntl(fd, F_GETFL); return r < 0 ? r : oflags_to_darwin(r);
@@ -189,7 +209,15 @@ int g_fcntl_arg(int fd, int cmd, long arg)
 		return 0;
 	case 50: return fd_path(fd, (char *)arg);
 	case 51: return fsync(fd);	/* F_FULLFSYNC */
-	case 67: return fcntl(fd, F_DUPFD_CLOEXEC, (int)arg);
+	case 73: {			/* F_SETNOSIGPIPE */
+		int on = arg != 0;
+		return g_setsockopt(fd, 0xffff, 0x1022, &on, sizeof on);
+	}
+	case 74: {			/* F_GETNOSIGPIPE */
+		int on = 0;
+		uint32_t l = sizeof on;
+		return g_getsockopt(fd, 0xffff, 0x1022, &on, &l) < 0 ? -1 : on;
+	}
 	}
 	dbg("fcntl: unsupported command %d", cmd);
 	return fail(EINVAL);
@@ -210,6 +238,10 @@ int g_ioctl_arg(int fd, unsigned long req, void *arg)
 	case 0x80087467: return ioctl(fd, TIOCSWINSZ, arg);
 	case 0x4004667f: return ioctl(fd, FIONREAD, arg);
 	case 0x8004667e: return ioctl(fd, FIONBIO, arg);
+	case 0x40487413: return g_tcgetattr(fd, arg);
+	case 0x80487414: return g_tcsetattr(fd, 0, arg);
+	case 0x80487415: return g_tcsetattr(fd, 1, arg);
+	case 0x80487416: return g_tcsetattr(fd, 2, arg);
 	case 0x20006601: return fcntl(fd, F_SETFD, FD_CLOEXEC);
 	case 0x20006602: return fcntl(fd, F_SETFD, 0);
 	}
@@ -696,7 +728,8 @@ static int g_gettimeofday(struct d_timeval *t, void *tz)
 /* ---- system information ---- */
 
 #define OSRELEASE "20.6.0"	/* the kernel of macOS 11.6 */
-#define OSVERSION "11.6"
+#define OSVERSION "11.6"	/* runtime/SystemVersion.plist says the same */
+#define OSBUILD "20G165"
 
 static int g_uname(struct d_utsname *d)
 {
@@ -757,6 +790,7 @@ int g_sysctlbyname(const char *name, void *old, size_t *oldlen, const void *new,
 	if (!strcmp(name, "kern.ostype")) s = "Darwin";
 	else if (!strcmp(name, "kern.osrelease")) s = OSRELEASE;
 	else if (!strcmp(name, "kern.osproductversion")) s = OSVERSION;
+	else if (!strcmp(name, "kern.osversion")) s = OSBUILD;
 	else if (!strcmp(name, "hw.machine")) s = "x86_64";
 	else if (!strcmp(name, "hw.ncpu") || !strcmp(name, "hw.activecpu") ||
 	    !strcmp(name, "hw.logicalcpu") || !strcmp(name, "hw.logicalcpu_max") ||
@@ -820,14 +854,16 @@ static uint32_t task_self = 0x103;	/* a plausible port name; Mach IPC isn't impl
 
 const struct builtin posix_builtins[] = {
 	/* identical on every host */
-	F(access) F(chdir) F(chown) F(close) F(dup) F(dup2) F(fchdir) F(fchown) F(fork) F(vfork)
+	G(access) F(chdir) F(chown) F(fchdir) F(fchown) F(fork)
+	/* A vfork child would share, and close, our record of open descriptors. */
+	N("_vfork", fork)
 	F(fsync) F(ftruncate) F(getcwd) F(getegid) F(geteuid) F(getgid) F(getgrgid) F(getgrnam)
 	F(getgroups) F(gethostname) F(getlogin) F(getpgid) F(getpgrp) F(getpid) F(getppid)
 	F(getsid) F(getuid) F(isatty) F(lchown) F(link) F(lseek) F(mkdtemp) F(mkstemp) F(mprotect)
 	F(munmap) F(nanosleep) F(nice) F(pause) F(pipe) F(pread) F(pwrite) F(read) F(readlink)
 	F(readv) F(rename) F(rmdir) F(sched_yield) F(setegid) F(seteuid) F(setgid) F(setpgid)
 	F(setsid) F(setuid) F(sleep) F(symlink) F(sync) F(tcgetpgrp) F(tcsetpgrp) F(truncate)
-	F(ttyname) F(unlink) F(usleep) F(write) F(writev) F(alarm) F(flock) F(_exit) F(getpriority)
+	F(ttyname) F(unlink) F(usleep) F(alarm) F(flock) F(_exit) F(getpriority)
 	F(setpriority) F(msync) F(mlock) F(munlock)
 	/* translated */
 	G(open) G(creat) G(openat) G(unlinkat) G(mkdirat) G(renameat) G(faccessat) G(readlinkat)

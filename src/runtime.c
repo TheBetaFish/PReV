@@ -7,6 +7,8 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -205,7 +207,9 @@ static ti g___muloti4(ti a, ti b, int *overflow)
 
 /* ---- files ---- */
 
-static int copy_fd(int in, int out)
+struct copy_state { off_t copied; };
+
+static int copy_fd(int in, int out, struct copy_state *st)
 {
 	char b[65536];
 	ssize_t n;
@@ -221,6 +225,8 @@ static int copy_fd(int in, int out)
 					return -1;
 				w = 0;
 			}
+		if (st)
+			st->copied += n;
 	}
 	return 0;
 }
@@ -228,8 +234,7 @@ static int copy_fd(int in, int out)
 static int g_fcopyfile(int in, int out, void *state, uint32_t flags)
 {
 	struct stat st;
-	(void)state;
-	if ((flags & 8) && copy_fd(in, out) < 0)
+	if ((flags & 8) && copy_fd(in, out, state) < 0)
 		return -1;
 	if ((flags & 2) && (fstat(in, &st) < 0 || fchmod(out, st.st_mode & 07777) < 0))
 		return -1;
@@ -269,7 +274,74 @@ static int g_copyfile(const char *from, const char *to, void *state, uint32_t fl
 	errno = e;
 	return r;
 }
-static void *g_copyfile_state_alloc(void) { return calloc(1, 64); }
+static void *g_copyfile_state_alloc(void) { return calloc(1, sizeof(struct copy_state)); }
+static int g_copyfile_state_get(struct copy_state *s, uint32_t what, void *out)
+{
+	if (what != 8)			/* COPYFILE_STATE_COPIED */
+		return fail(EINVAL);
+	*(off_t *)out = s->copied;
+	return 0;
+}
+/* Copy-on-write copies: callers fall back to copying. */
+static int g_clonefile(const char *a, const char *b, int f) { (void)a; (void)b; (void)f; return fail(ENOTSUP); }
+static int g_fclonefileat(int s, int d, const char *b, int f) { (void)s; (void)d; (void)b; (void)f; return fail(ENOTSUP); }
+/* Apple's bulk attribute calls: callers fall back to stat() and readdir(). */
+static int g_getattrlist(void) { return fail(ENOTSUP); }
+static int g_getattrlistbulk(void) { return fail(ENOTSUP); }
+static int g_fsetattrlist(void) { return fail(ENOTSUP); }
+static int g_fsctl(void) { return fail(ENOTTY); }
+static int g_futimes(int fd, const struct d_timeval *t)
+{
+	struct timespec ts[2];
+	for (int i = 0; t && i < 2; i++) {
+		ts[i].tv_sec = t[i].sec;
+		ts[i].tv_nsec = (long)t[i].usec * 1000;
+	}
+	return futimens(fd, t ? ts : NULL);
+}
+static int g_gethostuuid(uint8_t id[16], const void *wait)
+{
+	unsigned v[16];
+	FILE *f = fopen("/etc/machine-id", "re");
+	int n = 0;
+	(void)wait;
+	while (f && n < 16 && fscanf(f, "%2x", &v[n]) == 1) {
+		id[n] = (uint8_t)v[n];
+		n++;
+	}
+	if (f)
+		fclose(f);
+	return n == 16 ? 0 : fail(ENOENT);
+}
+static void g_srandomdev(void)
+{
+	unsigned s = 0;
+	if (getentropy(&s, sizeof s))
+		s = (unsigned)getpid();
+	srandom(s);
+}
+
+/* Allocation zones: there is one, and it's malloc. */
+static uint64_t the_zone[32];
+static void *g_malloc_default_zone(void) { return the_zone; }
+static void *g_malloc_create_zone(size_t n, unsigned f) { (void)n; (void)f; return the_zone; }
+static void g_malloc_set_zone_name(void *z, const char *n) { (void)z; (void)n; }
+static void *g_malloc_zone_malloc(void *z, size_t n) { (void)z; return malloc(n); }
+static void *g_malloc_zone_calloc(void *z, size_t n, size_t s) { (void)z; return calloc(n, s); }
+static void *g_malloc_zone_realloc(void *z, void *p, size_t n) { (void)z; return realloc(p, n); }
+static void *g_malloc_zone_memalign(void *z, size_t a, size_t n)
+{
+	void *p;
+	(void)z;
+	return posix_memalign(&p, a, n) ? NULL : p;
+}
+static void g_malloc_zone_free(void *z, void *p) { (void)z; free(p); }
+
+static int g_fsetxattr(int fd, const char *n, const void *v, size_t l, uint32_t pos, int opt)
+{
+	(void)fd; (void)n; (void)v; (void)l; (void)pos; (void)opt;
+	return fail(ENOTSUP);
+}
 static int g_copyfile_state_free(void *s) { free(s); return 0; }
 
 static int g_fchmodat(int dir, const char *p, uint16_t m, int flags)
@@ -437,13 +509,76 @@ static int g_CCRandomGenerateBytes(void *p, size_t n)
 /* Programs use this to opt out of the crash reporter, which we don't have. */
 static int g_task_set_exception_ports(void) { return 0; }
 
+/* ---- makecontext and friends; the switching itself is in asm.S ---- */
+
+int g_getcontext(void *uc);
+int g_setcontext(const void *uc);
+int g_swapcontext(void *from, const void *to);
+void prev_context_start(void);
+int g_pthread_sigmask(int h, const uint32_t *set, uint32_t *old);
+
+struct d_ucontext {
+	int32_t onstack;
+	uint32_t mask;
+	char *stack;
+	uint64_t stack_size, stack_flags;
+	struct d_ucontext *link;
+	uint64_t mcsize;
+	void *mcontext;
+	uint64_t rbx, rbp, r12, r13, r14, r15, rsp, rip, fp;
+};
+_Static_assert(offsetof(struct d_ucontext, rbx) == 56, "d_ucontext");
+_Static_assert(offsetof(struct d_ucontext, fp) == 120, "d_ucontext");
+
+int prev_context_save_mask(struct d_ucontext *u)
+{
+	g_pthread_sigmask(1, NULL, &u->mask);
+	return 0;
+}
+void prev_context_load_mask(const struct d_ucontext *u) { g_pthread_sigmask(3, &u->mask, NULL); }
+void prev_context_done(const struct d_ucontext *u)
+{
+	if (u->link)
+		g_setcontext(u->link);
+	exit(0);
+}
+static void g_makecontext(struct d_ucontext *u, void (*fn)(void), int argc, ...)
+{
+	uint64_t *sp = (uint64_t *)((uintptr_t)(u->stack + u->stack_size) & ~15ull);
+	va_list ap;
+	int extra = argc > 6 ? argc - 6 : 0;
+
+	sp -= (extra + 1) & ~1;
+	uint64_t *stack_args = sp, *regs = sp -= 6;	/* aligned again once they are popped */
+	va_start(ap, argc);
+	for (int i = 0; i < argc; i++) {
+		uint64_t v = va_arg(ap, uint64_t);
+		if (i < 6)
+			regs[i] = v;
+		else
+			stack_args[i - 6] = v;
+	}
+	va_end(ap);
+	u->r12 = (uint64_t)(uintptr_t)fn;
+	u->r13 = (uint64_t)(uintptr_t)u;
+	u->rbp = 0;
+	u->rsp = (uint64_t)(uintptr_t)sp;
+	u->rip = (uint64_t)(uintptr_t)prev_context_start;
+}
+
 const struct builtin runtime_builtins[] = {
 	G(_dyld_find_unwind_sections) G(_dyld_register_func_for_add_image)
 	G(_dyld_register_func_for_remove_image) G(dladdr) G(backtrace) G(backtrace_symbols)
 	G(backtrace_symbols_fd) G(__ulock_wait) G(__ulock_wake) G(__muloti4)
 	F(__divti3) F(__modti3) F(__udivti3) F(__umodti3) F(__floattidf) F(__floatuntidf)
 	F(__floattisf) F(__floatuntisf) F(__fixdfti) F(__fixsfti) F(__fixunsdfti) F(__fixunssfti)
-	G(copyfile) G(fcopyfile) G(copyfile_state_alloc) G(copyfile_state_free) G(fchmodat)
+	G(copyfile) G(fcopyfile) G(copyfile_state_alloc) G(getcontext) G(setcontext) G(swapcontext)
+	G(makecontext) G(copyfile_state_free) G(copyfile_state_get)
+	F(chroot) G(getattrlist) G(getattrlistbulk) G(fsetattrlist) G(fsctl) G(futimes)
+	G(gethostuuid) G(srandomdev) G(malloc_default_zone) G(malloc_create_zone)
+	G(malloc_set_zone_name) G(malloc_zone_malloc) G(malloc_zone_calloc) G(malloc_zone_realloc)
+	G(malloc_zone_memalign) G(malloc_zone_free)
+	G(clonefile) G(fclonefileat) G(fsetxattr) G(fchmodat)
 	G(utimensat) G(futimens) G(statvfs) G(fstatvfs) G(pselect) G(confstr)
 	G(pthread_mach_thread_np) G(pthread_getschedparam) G(task_set_exception_ports)
 	G(CCRandomGenerateBytes) F(getloadavg)

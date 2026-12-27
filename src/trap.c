@@ -12,7 +12,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/uio.h>
+#include <poll.h>
 #include <ucontext.h>
 #include <unistd.h>
 #ifdef __linux__
@@ -51,9 +53,9 @@ static int64_t dispatch(uint64_t nr, const int64_t a[6], bool *unknown)
 	if (nr >> 24 == 2) switch (n) {
 	case 1: _exit((int)a[0]);
 	case 3: case 396: return read((int)a[0], p1, (size_t)a[2]);
-	case 4: case 397: return write((int)a[0], p1, (size_t)a[2]);
+	case 4: case 397: return g_write((int)a[0], p1, (size_t)a[2]);
 	case 5: case 398: return g_open_mode(p0, (int)a[1], (int)a[2]);
-	case 6: case 399: return close((int)a[0]);
+	case 6: case 399: return g_close((int)a[0]);
 	case 7: case 400: return g_wait4((pid_t)a[0], p1, (int)a[2], (void *)a[3]);
 	case 9: return link(p0, p1);
 	case 10: return unlink(p0);
@@ -62,10 +64,10 @@ static int64_t dispatch(uint64_t nr, const int64_t a[6], bool *unknown)
 	case 20: return getpid();
 	case 24: return getuid();
 	case 25: return geteuid();
-	case 33: return access(p0, (int)a[1]);
+	case 33: return g_access(p0, (int)a[1]);
 	case 37: return g_kill((pid_t)a[0], (int)a[1]);
 	case 39: return getppid();
-	case 41: return dup((int)a[0]);
+	case 41: return g_dup((int)a[0]);
 	case 43: return getegid();
 	case 47: return getgid();
 	case 54: return g_ioctl_arg((int)a[0], (unsigned long)a[1], (void *)a[2]);
@@ -74,9 +76,29 @@ static int64_t dispatch(uint64_t nr, const int64_t a[6], bool *unknown)
 	case 59: return g_execve(p0, p1, (void *)a[2]);
 	case 73: return munmap(p0, (size_t)a[1]);
 	case 74: return mprotect(p0, (size_t)a[1], (int)a[2]);
-	case 90: return dup2((int)a[0], (int)a[1]);
+	case 90: return g_dup2((int)a[0], (int)a[1]);
 	case 92: case 406: return g_fcntl_arg((int)a[0], (int)a[1], (long)a[2]);
 	case 95: return fsync((int)a[0]);
+	case 27: case 401: return g_recvmsg((int)a[0], p1, (int)a[2]);
+	case 28: case 402: return g_sendmsg((int)a[0], p1, (int)a[2]);
+	case 29: case 403:
+		return g_recvfrom((int)a[0], p1, (size_t)a[2], (int)a[3], (void *)a[4], (uint32_t *)a[5]);
+	case 30: case 404: return g_accept((int)a[0], p1, (uint32_t *)a[2]);
+	case 31: return g_getpeername((int)a[0], p1, (uint32_t *)a[2]);
+	case 32: return g_getsockname((int)a[0], p1, (uint32_t *)a[2]);
+	case 97: return g_socket((int)a[0], (int)a[1], (int)a[2]);
+	case 98: case 409: return g_connect((int)a[0], p1, (uint32_t)a[2]);
+	case 104: return g_bind((int)a[0], p1, (uint32_t)a[2]);
+	case 105: return g_setsockopt((int)a[0], (int)a[1], (int)a[2], (void *)a[3], (uint32_t)a[4]);
+	case 106: return listen((int)a[0], (int)a[1]);
+	case 118: return g_getsockopt((int)a[0], (int)a[1], (int)a[2], (void *)a[3], (uint32_t *)a[4]);
+	case 133: case 413:
+		return g_sendto((int)a[0], p1, (size_t)a[2], (int)a[3], (void *)a[4], (uint32_t)a[5]);
+	case 134: return shutdown((int)a[0], (int)a[1]);
+	case 135: return g_socketpair((int)a[0], (int)a[1], (int)a[2], (int *)a[3]);
+	case 230: case 417: return poll(p0, (nfds_t)(uint32_t)a[1], (int)a[2]);
+	case 362: return g_kqueue();
+	case 363: return g_kevent((int)a[0], p1, (int)a[2], (void *)a[3], (int)a[4], (void *)a[5]);
 	case 116: {
 		struct d_timeval *t = p0;
 		struct timespec h;
@@ -88,7 +110,7 @@ static int64_t dispatch(uint64_t nr, const int64_t a[6], bool *unknown)
 		return 0;
 	}
 	case 120: case 411: return readv((int)a[0], p1, (int)a[2]);
-	case 121: case 412: return writev((int)a[0], p1, (int)a[2]);
+	case 121: case 412: return g_writev((int)a[0], p1, (int)a[2]);
 	case 128: return rename(p0, p1);
 	case 136: return mkdir(p0, (mode_t)a[1]);
 	case 137: return rmdir(p0);
