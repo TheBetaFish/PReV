@@ -8,7 +8,8 @@ PCFLAGS = -std=gnu11 -D_GNU_SOURCE -fno-strict-aliasing -fno-builtin $(WARN)
 OBJS = src/main.o src/image.o src/fixups.o src/tlv.o src/trap.o src/builtin.o \
 	src/translate.o src/posix.o src/thread.o src/libc.o src/spawn.o src/locale.o src/runtime.o \
 	src/frameworks.o src/net.o src/kqueue.o src/tty.o src/trust.o \
-	src/unixapi.o src/sysinfo.o src/asm.o
+	src/unixapi.o src/sysinfo.o src/dispatch.o \
+	src/fsevents.o src/watch.o src/watch_inotify.o src/watch_kqueue.o src/asm.o
 HDRS = src/prev.h src/macho.h src/darwin.h
 
 all: prev

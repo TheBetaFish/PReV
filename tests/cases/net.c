@@ -3,6 +3,7 @@
 #include <sys/event.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -384,6 +385,35 @@ static void queue(void)
 	CHECK(e[0].fflags == (NOTE_WRITE | NOTE_EXTEND));
 	CHECK(!rename("watched", "moved") && ev1(kq2, e, 1000) == 1 && (e[0].fflags & NOTE_RENAME));
 	CHECK(!unlink("moved") && ev1(kq2, e, 1000) == 1 && (e[0].fflags & NOTE_DELETE));
+	close(f);
+	/* More of them than Linux allows inotify descriptors; folders, removed while open. */
+	int dirs[200], twin;
+	char name[32];
+	for (int i = 0; i < 200; i++) {
+		snprintf(name, sizeof name, "watched%d", i);
+		CHECK(!mkdir(name, 0700) && (dirs[i] = open(name, O_EVTONLY)) >= 0);
+		EV_SET(&c[0], dirs[i], EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE | NOTE_DELETE | NOTE_ATTRIB, 0, NULL);
+		CHECK(!kevent(kq2, c, 1, NULL, 0, NULL));
+	}
+	CHECK(!mkdir("watched7/sub", 0700) && ev1(kq2, e, 1000) == 1 && e[0].ident == dirs[7]);
+	CHECK((e[0].fflags & NOTE_WRITE) && !rmdir("watched7/sub") && ev1(kq2, e, 1000) == 1);
+	for (int i = 0; i < 200; i++) {
+		snprintf(name, sizeof name, "watched%d", i);
+		CHECK(!rmdir(name) && ev1(kq2, e, 1000) == 1 && e[0].ident == dirs[i] && (e[0].fflags & NOTE_DELETE));
+		close(dirs[i]);
+	}
+	/* Two descriptors for a file: closing one leaves the other's event alone. */
+	CHECK((f = open("watched", O_RDWR | O_CREAT, 0600)) >= 0 && (twin = open("watched", O_EVTONLY)) >= 0);
+	EV_SET(&c[0], f, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE | NOTE_ATTRIB, 0, NULL);
+	EV_SET(&c[1], twin, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE | NOTE_ATTRIB, 0, NULL);
+	CHECK(!kevent(kq2, c, 2, NULL, 0, NULL) && !close(twin));
+	CHECK(write(f, "123", 3) == 3 && ev1(kq2, e, 1000) == 1 && e[0].ident == f && e[0].fflags == NOTE_WRITE);
+	CHECK(!ftruncate(f, 0) && ev1(kq2, e, 1000) == 1 && e[0].fflags == NOTE_ATTRIB);
+	/* Failures are -1 in all 64 bits, as Go expects. */
+	long (*wide)(int, const struct kevent *, int, void *, int, void *) = (void *)kevent;
+	EV_SET(&c[0], f, EVFILT_VNODE, EV_DELETE, 0, 0, NULL);
+	CHECK(!wide(kq2, c, 1, NULL, 0, NULL) && wide(kq2, c, 1, NULL, 0, NULL) == -1 && errno == ENOENT);
+	CHECK(!unlink("watched") && !ev1(kq2, e, 0));
 	close(f);
 	close(kq2);
 	CHECK(kevent(kq2, NULL, 0, e, 1, &zero) == -1 && errno == EBADF);

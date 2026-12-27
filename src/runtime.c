@@ -305,7 +305,7 @@ static int g_futimes(int fd, const struct d_timeval *t)
 	}
 	return futimens(fd, t ? ts : NULL);
 }
-static int g_gethostuuid(uint8_t id[16], const void *wait)
+int g_gethostuuid(uint8_t id[16], const void *wait)
 {
 	unsigned v[16];
 	FILE *f = fopen("/etc/machine-id", "re");

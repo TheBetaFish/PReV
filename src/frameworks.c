@@ -18,8 +18,8 @@
 /* ---- CoreFoundation ---- */
 
 enum { T_STRING = 7, T_NULL = 16, T_DICT = 18, T_ARRAY = 19, T_DATA = 20, T_BOOLEAN = 21,
-    T_NUMBER = 22, T_ERROR = 27, T_DATE = 42, T_TIMEZONE = 43, T_OTHER = 100, T_CERT, T_TRUST,
-    T_IDENTITY, T_KEY, T_POLICY };
+    T_NUMBER = 22, T_ERROR = 27, T_URL = 29, T_DATE = 42, T_TIMEZONE = 43, T_OTHER = 100, T_CERT, T_TRUST,
+    T_IDENTITY, T_KEY, T_POLICY, T_UUID };
 
 typedef const void *(*retain_fn)(const void *alloc, const void *v);
 typedef void (*release_fn)(const void *alloc, const void *v);
@@ -113,7 +113,7 @@ static uint8_t g_CFEqual(const struct cf *a, const struct cf *b)
 	if (!a || !b || a->type != b->type)
 		return 0;
 	switch (a->type) {
-	case T_STRING: case T_TIMEZONE: case T_DATA: case T_CERT:
+	case T_STRING: case T_TIMEZONE: case T_DATA: case T_CERT: case T_URL:
 		return a->n == b->n && !memcmp(a->v, b->v, (size_t)a->n);
 	case T_NUMBER:
 		return (a->real ? a->d : (double)a->i) == (b->real ? b->d : (double)b->i);
@@ -137,6 +137,7 @@ TYPE_ID(CFBooleanGetTypeID, T_BOOLEAN)
 TYPE_ID(CFNumberGetTypeID, T_NUMBER)
 TYPE_ID(CFDateGetTypeID, T_DATE)
 TYPE_ID(CFErrorGetTypeID, T_ERROR)
+TYPE_ID(CFURLGetTypeID, T_URL)
 TYPE_ID(SecCertificateGetTypeID, T_CERT)
 TYPE_ID(SecIdentityGetTypeID, T_IDENTITY)
 TYPE_ID(SecKeyGetTypeID, T_KEY)
@@ -156,6 +157,9 @@ static const double since1970 = 978307200.0;
 
 #define STRINGS(X) \
 	X(kCFErrorDomainOSStatus, "NSOSStatusErrorDomain") \
+	X(kCFErrorDomainPOSIX, "NSPOSIXErrorDomain") \
+	X(kCFRunLoopDefaultMode, "kCFRunLoopDefaultMode") \
+	X(kCFRunLoopCommonModes, "kCFRunLoopCommonModes") \
 	X(kSCDynamicStoreUseSessionKeys, "UseSessionKeys") \
 	X(kSCPropNetProxiesHTTPEnable, "HTTPEnable") \
 	X(kSCPropNetProxiesHTTPPort, "HTTPPort") \
@@ -314,6 +318,24 @@ static void g_CFArrayAppendValue(struct cf *c, void *v)
 	}
 	c->v[c->n++] = c->retain ? (void *)c->retain(NULL, v) : v;
 }
+static void g_CFArrayInsertValueAtIndex(struct cf *c, long at, void *v)
+{
+	g_CFArrayAppendValue(c, v);
+	void *last = c->v[c->n - 1];
+	if (at >= 0 && at < c->n - 1) {
+		memmove(c->v + at + 1, c->v + at, (size_t)(c->n - 1 - at) * sizeof(void *));
+		c->v[at] = last;
+	}
+}
+static void g_CFArrayRemoveValueAtIndex(struct cf *c, long at)
+{
+	if (at < 0 || at >= c->n)
+		return;
+	void *old = c->v[at];
+	memmove(c->v + at, c->v + at + 1, (size_t)(--c->n - at) * sizeof(void *));
+	if (c->release)
+		c->release(NULL, old);
+}
 static struct cf *g_CFArrayCreate(void *alloc, void **v, long n, const struct callbacks *cb)
 {
 	(void)alloc;
@@ -429,6 +451,109 @@ static struct cf *g_CFErrorCreate(void *alloc, struct cf *domain, long code, str
 	c->info = info ? g_CFRetain(info) : NULL;
 	c->code = code;
 	return c;
+}
+
+/*
+ * File URLs: just the path, which is all that programs ask of them on the way to
+ * FSEvents. A "file reference" follows a file that is renamed on macOS; here it
+ * stays with the path.
+ */
+static struct cf *url_new(const char *path, size_t n)
+{
+	while (n > 1 && path[n - 1] == '/')
+		n--;
+	return cf_bytes(T_URL, path, n);
+}
+static struct cf *g_CFURLCreateFromFileSystemRepresentation(void *alloc, const char *path, long n,
+    uint8_t dir)
+{
+	(void)alloc; (void)dir;
+	return path && n > 0 && !memchr(path, 0, (size_t)n) ? url_new(path, (size_t)n) : NULL;
+}
+static struct cf *g_CFURLCreateWithFileSystemPath(void *alloc, const struct cf *path, long style, uint8_t dir)
+{
+	(void)alloc; (void)dir;
+	if (style) {
+		STUB("only POSIX paths are supported");
+		return NULL;
+	}
+	return path && path->n ? url_new(BYTES(path), (size_t)path->n) : NULL;
+}
+static struct cf *g_CFURLCopyFileSystemPath(const struct cf *u, long style)
+{
+	if (style) {
+		STUB("only POSIX paths are supported");
+		return NULL;
+	}
+	return cf_new(BYTES(u));
+}
+static uint8_t g_CFURLGetFileSystemRepresentation(const struct cf *u, uint8_t absolute, char *b, long n)
+{
+	char *full = absolute && BYTES(u)[0] != '/' ? realpath(BYTES(u), NULL) : NULL;
+	const char *p = full ? full : BYTES(u);
+	bool fits = n > 0 && strlen(p) < (size_t)n;
+	if (fits)
+		strcpy(b, p);
+	free(full);
+	return fits;
+}
+static struct cf *g_CFURLCopyAbsoluteURL(const struct cf *u)
+{
+	char *cwd = BYTES(u)[0] == '/' ? NULL : getcwd(NULL, 0);
+	if (!cwd)
+		return url_new(BYTES(u), (size_t)u->n);
+	size_t n = strlen(cwd) + (size_t)u->n + 2;
+	char *full = xcalloc(1, n);
+	snprintf(full, n, "%s/%s", cwd, BYTES(u));
+	struct cf *r = url_new(full, strlen(full));
+	free(full);
+	free(cwd);
+	return r;
+}
+static uint8_t g_CFURLResourceIsReachable(const struct cf *u, struct cf **err)
+{
+	int e = access(BYTES(u), F_OK) ? errno_to_darwin(errno) : 0;
+	if (err)
+		*err = e ? g_CFErrorCreate(NULL, kCFErrorDomainPOSIX, e, NULL) : NULL;
+	return !e;
+}
+static struct cf *g_CFURLCreateFileReferenceURL(void *alloc, const struct cf *u, struct cf **err)
+{
+	(void)alloc;
+	return g_CFURLResourceIsReachable(u, err) ? url_new(BYTES(u), (size_t)u->n) : NULL;
+}
+/* From a reference back to a path: the real one, as the filesystem has it. */
+static struct cf *g_CFURLCreateFilePathURL(void *alloc, const struct cf *u, struct cf **err)
+{
+	(void)alloc;
+	if (!g_CFURLResourceIsReachable(u, err))
+		return NULL;
+	char *full = realpath(BYTES(u), NULL);
+	struct cf *r = full ? url_new(full, strlen(full)) : url_new(BYTES(u), (size_t)u->n);
+	free(full);
+	return r;
+}
+static struct cf *g_CFURLCopyLastPathComponent(const struct cf *u)
+{
+	const char *slash = strrchr(BYTES(u), '/');
+	return cf_new(slash && slash[1] ? slash + 1 : BYTES(u));
+}
+static struct cf *g_CFURLCreateCopyDeletingLastPathComponent(void *alloc, const struct cf *u)
+{
+	const char *p = BYTES(u), *slash = strrchr(p, '/');
+	(void)alloc;
+	return !slash ? url_new(".", 1) : url_new(p, slash == p ? 1 : (size_t)(slash - p));
+}
+static struct cf *g_CFURLCreateCopyAppendingPathComponent(void *alloc, const struct cf *u,
+    const struct cf *name, uint8_t dir)
+{
+	size_t n = (size_t)(u->n + name->n) + 2;
+	char *full = xcalloc(1, n);
+	(void)alloc; (void)dir;
+	snprintf(full, n, "%s%s%s", BYTES(u), BYTES(u)[u->n - 1] == '/' ? "" : "/", BYTES(name));
+	struct cf *r = url_new(full, strlen(full));
+	free(full);
+	return r;
 }
 static long g_CFErrorGetCode(struct cf *c) { return c->code; }
 static struct cf *g_CFErrorGetDomain(struct cf *c) { return c->domain; }
@@ -783,14 +908,57 @@ static int g_del_curterm(void *t)
 	return 0;
 }
 
+static struct cf *g_CFStringCreateCopy(void *alloc, struct cf *s)
+{
+	(void)alloc;
+	return cf_bytes(T_STRING, s->v, (size_t)s->n);
+}
+static struct cf *g_CFUUIDCreateString(void *alloc, struct cf *u)
+{
+	const uint8_t *b = (const uint8_t *)u->v;
+	char s[37];
+	(void)alloc;
+	snprintf(s, sizeof s, "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+	    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+	    b[14], b[15]);
+	return cf_new(s);
+}
+
+/* ---- for the other files ---- */
+struct cf *cf_string(const char *s) { return cf_new(s); }
+const char *cf_text(const struct cf *c) { return c && c->type == T_STRING ? (const char *)c->v : NULL; }
+struct cf *cf_list(void) { return g_CFArrayCreateMutable(NULL, 0, &cb_type); }
+void cf_add(struct cf *list, struct cf *item)
+{
+	g_CFArrayAppendValue(list, item);
+	g_CFRelease(item);
+}
+long cf_count(const struct cf *l) { return l && l->type == T_ARRAY ? l->n : -1; }
+struct cf *cf_at(const struct cf *l, long i) { return l->v[i]; }
+struct cf *cf_box(size_t bytes)
+{
+	struct cf *c = cf_make(T_OTHER, bytes);
+	c->refs = -1;
+	return c;
+}
+void *cf_unbox(struct cf *c) { return c->v; }
+struct cf *cf_uuid(const uint8_t id[16]) { return cf_bytes(T_UUID, id, 16); }
+void cf_release(struct cf *c) { g_CFRelease(c); }
+
 const struct builtin framework_builtins[] = {
+	G(CFStringCreateCopy) G(CFUUIDCreateString)
 	G(CFRetain) G(CFRelease) G(CFEqual) G(CFGetTypeID) G(CFTimeZoneCopySystem)
 	G(CFTimeZoneGetName) G(CFStringGetTypeID) G(CFStringCreateWithBytes)
 	G(CFStringCreateWithBytesNoCopy) G(CFStringCreateWithCString) G(CFStringGetLength)
 	G(CFStringGetCStringPtr) G(CFStringGetMaximumSizeForEncoding) G(CFStringGetCString)
 	G(CFStringGetBytes) G(CFDataGetTypeID) G(CFDataCreate) G(CFDataGetBytePtr)
 	G(CFDataGetLength) G(CFArrayGetTypeID) G(CFArrayCreate) G(CFArrayGetCount)
-	G(CFArrayGetValueAtIndex) G(CFArrayCreateMutable) G(CFArrayAppendValue)
+	G(CFArrayGetValueAtIndex) G(CFArrayCreateMutable) G(CFArrayAppendValue) G(CFArrayInsertValueAtIndex)
+	G(CFArrayRemoveValueAtIndex) G(CFURLGetTypeID) G(CFURLCreateFromFileSystemRepresentation)
+	G(CFURLCreateWithFileSystemPath) G(CFURLCopyFileSystemPath) G(CFURLGetFileSystemRepresentation)
+	G(CFURLCopyAbsoluteURL) G(CFURLResourceIsReachable) G(CFURLCreateFileReferenceURL)
+	G(CFURLCreateFilePathURL) G(CFURLCopyLastPathComponent) G(CFURLCreateCopyDeletingLastPathComponent)
+	G(CFURLCreateCopyAppendingPathComponent)
 	G(CFStringCreateExternalRepresentation) G(CFDictionaryGetTypeID) G(CFDictionaryCreate)
 	G(CFDictionaryGetValue) G(CFDictionaryGetValueIfPresent) G(CFDictionaryGetCount)
 	G(CFBooleanGetTypeID) G(CFBooleanGetValue) G(CFNumberGetTypeID) G(CFNumberCreate)
@@ -824,7 +992,8 @@ const struct builtin framework_builtins[] = {
 };
 bool framework_partial(const char *n)
 {
-	static const char *const names[] = { "CoreFoundation", "IOKit", "Security",
+	static const char *const names[] = { "CoreFoundation", "CoreServices", "IOKit",
+	    "Security",
 	    "SystemConfiguration" };
 	char full[128];
 

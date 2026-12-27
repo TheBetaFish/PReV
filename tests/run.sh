@@ -55,7 +55,7 @@ suite() {	# suite LABEL linker-args...
 		link -dylib -install_name @rpath/libfoo.dylib "$d/libfoo.o" -o "$d/lib/libfoo.dylib" || exit 1
 		rp="-rpath @executable_path/lib" und="-undefined dynamic_lookup"
 	fi
-	for t in start files signals threads text rawsys spawn net context apple machine; do
+	for t in start files signals threads text rawsys spawn net context apple machine fsevents; do
 		link "$d/$t.o" -o "$d/$t" || exit 1
 	done
 	link "$d/usedylib.o" "$d/lib/libfoo.dylib" $rp -o "$d/usedylib" || exit 1
@@ -70,6 +70,9 @@ bye" env PREV_TEST=yes "$PREV" "$d/start" one "two words"
 	for t in files signals threads text rawsys spawn net context apple machine; do
 		expect "$label $t" 0 ok "$PREV" "$d/$t"
 	done
+	# It provokes a warning on purpose. The second is how FreeBSD does it.
+	expect "$label fsevents" 0 ok env PREV_WARN=0 "$PREV" "$d/fsevents"
+	expect "$label fsevents (kqueue)" 0 ok env PREV_WARN=0 PREV_WATCH=kqueue "$PREV" "$d/fsevents"
 	expect "$label usedylib" 0 "libfoo init
 main init
 ok" "$PREV" "$d/usedylib"

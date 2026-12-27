@@ -1,4 +1,4 @@
-/* libSystem: posix_spawn, dlfcn, dyld queries, dispatch semaphores and _r lookups. */
+/* libSystem: posix_spawn, dlfcn, dyld queries and _r lookups. */
 #include <dirent.h>
 #include <errno.h>
 #include <grp.h>
@@ -183,74 +183,6 @@ static void g__tlv_atexit(void (*f)(void *), void *obj)
 	__cxa_thread_atexit_impl(f, obj, &__dso_handle);
 }
 
-/* ---- dispatch semaphores (the rest of libdispatch isn't here) ---- */
-
-struct sem { pthread_mutex_t m; pthread_cond_t c; long n; };
-
-static struct sem *g_dispatch_semaphore_create(long n)
-{
-	struct sem *s;
-	if (n < 0)
-		return NULL;
-	s = xcalloc(1, sizeof *s);
-	pthread_mutex_init(&s->m, NULL);
-	pthread_condattr_t a;
-	pthread_condattr_init(&a);
-	pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-	pthread_cond_init(&s->c, &a);
-	pthread_condattr_destroy(&a);
-	s->n = n;
-	return s;
-}
-static long g_dispatch_semaphore_signal(struct sem *s)
-{
-	pthread_mutex_lock(&s->m);
-	long woke = s->n++ < 0;
-	pthread_cond_signal(&s->c);
-	pthread_mutex_unlock(&s->m);
-	return woke;
-}
-static uint64_t g_dispatch_time(uint64_t when, int64_t delta)
-{
-	struct timespec t;
-	if (when == UINT64_MAX)
-		return when;
-	if (when >> 63) {	/* wall-clock times, from dispatch_walltime() */
-		dbg("dispatch_time: wall-clock base is not supported");
-		return UINT64_MAX;
-	}
-	if (!when) {
-		clock_gettime(CLOCK_MONOTONIC, &t);
-		when = (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
-	}
-	if (delta >= 0)		/* saturate to "forever" */
-		return (uint64_t)delta > INT64_MAX - when ? UINT64_MAX : when + (uint64_t)delta;
-	return when > -(uint64_t)delta ? when + (uint64_t)delta : 1;
-}
-static long g_dispatch_semaphore_wait(struct sem *s, uint64_t until)
-{
-	int r = 0;
-	if (!until)
-		until = 1;	/* DISPATCH_TIME_NOW: only poll */
-	struct timespec t = { (time_t)(until / 1000000000), (long)(until % 1000000000) };
-	pthread_mutex_lock(&s->m);
-	while (s->n <= 0 && !r)
-		r = until == UINT64_MAX ? pthread_cond_wait(&s->c, &s->m) :
-		    pthread_cond_timedwait(&s->c, &s->m, &t);
-	if (s->n > 0) {
-		s->n--;
-		r = 0;
-	}
-	pthread_mutex_unlock(&s->m);
-	return r ? 49 : 0;	/* KERN_OPERATION_TIMED_OUT */
-}
-static void g_dispatch_release(struct sem *s)
-{
-	pthread_cond_destroy(&s->c);
-	pthread_mutex_destroy(&s->m);
-	free(s);
-}
-
 /* ---- reentrant lookups ---- */
 
 static int pw_result(int r, const struct passwd *h, struct d_passwd *d, struct d_passwd **out)
@@ -310,9 +242,7 @@ const struct builtin spawn_builtins[] = {
 	G(posix_spawn_file_actions_addclose) G(posix_spawn_file_actions_addopen)
 	G(posix_spawn) G(posix_spawnp) G(dlsym) G(dlopen) G(dlclose) G(dlerror)
 	G(_dyld_image_count) G(_dyld_get_image_header) G(_dyld_get_image_vmaddr_slide)
-	G(_dyld_get_image_name) G(_tlv_atexit) G(dispatch_semaphore_create)
-	G(dispatch_semaphore_signal) G(dispatch_semaphore_wait) G(dispatch_time)
-	G(dispatch_release) G(getpwuid_r) G(getpwnam_r) G(getgrgid_r) G(getgrnam_r)
+	G(_dyld_get_image_name) G(_tlv_atexit) G(getpwuid_r) G(getpwnam_r) G(getgrgid_r) G(getgrnam_r)
 	G(sigaltstack) F(setgroups) F(posix_madvise)
 	{ NULL, NULL }
 };

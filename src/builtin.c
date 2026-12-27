@@ -25,7 +25,8 @@ void builtin_init(void)
 	};
 	const struct builtin *src[] = { core, posix_builtins, thread_builtins, libc_builtins,
 	    spawn_builtins, locale_builtins, runtime_builtins, framework_builtins,
-	    net_builtins, kqueue_builtins, tty_builtins, unixapi_builtins, sysinfo_builtins };
+	    net_builtins, kqueue_builtins, tty_builtins, unixapi_builtins, sysinfo_builtins,
+	    dispatch_builtins, fsevents_builtins };
 
 	for (int pass = 0; pass < 2; pass++) {
 		count = 0;

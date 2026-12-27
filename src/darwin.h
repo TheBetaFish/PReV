@@ -138,6 +138,30 @@ const struct der *trust_roots(size_t *n);
 int trust_check(const struct trust_query *q, struct der **chain, size_t *nchain, char err[160]);
 void trust_chain_free(struct der *chain, size_t n);
 
+/* frameworks.c: CoreFoundation values */
+struct cf;
+struct cf *cf_string(const char *s);
+const char *cf_text(const struct cf *c);	/* UTF-8, NUL-terminated; NULL if not a string */
+struct cf *cf_list(void);			/* an empty array that owns what is added */
+void cf_add(struct cf *list, struct cf *item);	/* takes over the reference */
+long cf_count(const struct cf *list);		/* -1 if not an array */
+struct cf *cf_at(const struct cf *list, long i);
+struct cf *cf_box(size_t bytes);		/* zeroed room, never freed */
+void *cf_unbox(struct cf *c);
+struct cf *cf_uuid(const uint8_t id[16]);
+void cf_release(struct cf *c);
+
+/* dispatch.c */
+struct queue;
+void g_dispatch_retain(void *o);
+void g_dispatch_release(void *o);
+void queue_run(struct queue *q, void (*f)(void *), void *arg);
+void loop_sources(struct cf *loop, int more);	/* a loop without any returns at once */
+void loop_post(struct cf *loop, void (*f)(void *), void *arg);
+void loop_catch_up(struct cf *loop);		/* run what was posted, here and now */
+bool loop_is_mine(struct cf *loop);
+
+int g_gethostuuid(uint8_t id[16], const void *wait);
 void commpage_setup(void);	/* sysinfo.c */
 const char *cpu_brand(void);
 void thread_setup(void);	/* thread.c: call on each new thread */
@@ -169,8 +193,8 @@ ssize_t g_recvmsg(int fd, struct d_msghdr *d, int fl);
 int g_setsockopt(int fd, int level, int opt, const void *v, uint32_t len);
 int g_getsockopt(int fd, int level, int opt, void *v, uint32_t *len);
 int net_iflist(int what, int only, void *old, size_t *len);	/* for sysctl */
-int g_kqueue(void);
-int g_kevent(int kq, const void *in, int nin, void *out, int nout, const struct timespec *ts);
+long g_kqueue(void);
+long g_kevent(int kq, const void *in, int nin, void *out, int nout, const struct timespec *ts);
 void kqueue_forget(int fd);	/* call before closing a descriptor */
 void kqueue_dup(int fd, int copy);
 void fd_copied(int fd, int copy);	/* call after duplicating one */
@@ -181,7 +205,7 @@ struct builtin { const char *name; void *addr; };
 extern const struct builtin posix_builtins[], thread_builtins[], libc_builtins[],
     spawn_builtins[], locale_builtins[], runtime_builtins[], framework_builtins[],
     net_builtins[], kqueue_builtins[], tty_builtins[],
-    unixapi_builtins[], sysinfo_builtins[];
+    unixapi_builtins[], sysinfo_builtins[], dispatch_builtins[], fsevents_builtins[];
 void libc_init(void);
 int maskrune(int32_t c, unsigned long f);	/* in the current locale */
 

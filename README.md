@@ -16,7 +16,8 @@ official macOS builds run on Linux: `jq` 1.7.1, `ninja` 1.12.1, `protoc` 29.3,
 0.14.0, `oha` 1.8.0, `miniserve` 0.29.0, `dufs` 0.43.0, the
 [static-curl](https://github.com/stunnel/static-curl) build of `curl` 8.11.0, and
 in Go `gh` 2.63.2, `rclone` 1.68.2, `caddy` 2.8.4, `lazygit` 0.44.1, `fzf` 0.56.3,
-`yq` 4.44.6 and `age` 1.2.0.
+`yq` 4.44.6, `age` 1.2.0, `hugo` 0.139.4 and `docker-compose` 2.31.0. `mdbook` 0.4.43
+is a Rust one that watches files.
 
 | Area | State |
 | --- | --- |
@@ -29,7 +30,8 @@ in Go `gh` 2.63.2, `rclone` 1.68.2, `caddy` 2.8.4, `lazygit` 0.44.1, `fzf` 0.56.
 | Asking macOS to check a certificate, as Go programs do | Works, using the host's `libcrypto` and trusted certificates. Without them every certificate is refused |
 | HTTPS through Apple's Secure Transport | Missing: such connections fail |
 | Terminal settings (`termios`) | Works |
-| `kqueue` signal events, most of Mach and libdispatch, `dlopen` of files | Missing |
+| Watching files: `EVFILT_VNODE` and FSEvents | Works: `docker-compose watch`, `hugo server`, `mdbook watch` |
+| `kqueue` signal events, most of Mach and libdispatch (there are serial queues and semaphores), `dlopen` of files | Missing |
 | Raw `syscall` instructions | About 70 common calls |
 | C++: `libc++`, exceptions, RTTI, threads, `std::filesystem`; Rust panics | Works |
 | Go programs | Works, with or without cgo. Go's own tests pass for the runtime, `net/http`, `crypto/x509` and about 35 other packages, bar a few cases |
@@ -40,8 +42,7 @@ To see what a program needs that PReV lacks:
 
     ./prev --check path/to/macos-program
 
-Known gaps for Go programs: watching folders through Apple's FSEvents (`docker
-compose` needs it), `ptrace`, extended attributes, and network interfaces'
+Known gaps for Go programs: `ptrace`, extended attributes, and network interfaces'
 multicast addresses, which come back empty.
 
 Missing functions don't stop a program from starting. PReV stops it, naming
@@ -50,6 +51,22 @@ the function, if it calls one. `PREV_DEBUG=1` shows what the loader does, and
 
 A few functions only pretend to work, because programs are fine without them. Each
 says so once on stderr; `PREV_WARN=0` hides that.
+
+### Watching files
+
+FSEvents uses `inotify` on Linux and `kqueue` on FreeBSD, and differs from a Mac in
+a few ways:
+
+- A program can't ask to be spared its own changes (`IgnoreSelf`): it gets them too.
+- There is no journal. "What changed since event X" is worked out from the times on
+  the files, so it can't name files deleted while nobody was watching.
+- Linux limits how many folders can be watched. If a tree is too big, PReV says so;
+  raise `fs.inotify.max_user_watches`.
+- `kqueue` needs an open descriptor for every file. Past seven eighths of the limit
+  (`ulimit -n`) PReV tells the program which files it can't follow.
+- `kqueue` can't tell a file moved in from elsewhere from a new one.
+
+`PREV_WATCH=kqueue` uses the FreeBSD way on Linux, for testing.
 
 ### Running Mac programs by name
 
@@ -86,7 +103,9 @@ PReV is not a sandbox. A Mac program run with it can do anything you can.
 7. `frameworks.c` has basic CoreFoundation values and the few SystemConfiguration
    and Security calls that command-line programs share. `trust.c` checks
    certificates for it with the host's `libcrypto`, loaded only when needed.
-8. Go brings its own runtime and depends on details most programs never see: the
+8. `fsevents.c` is FSEvents. It gets changes from `watch_inotify.c` or
+   `watch_kqueue.c` and delivers them through the queues and run loops in `dispatch.c`.
+9. Go brings its own runtime and depends on details most programs never see: the
    order of things on the starting stack, a slot at `%gs:0x30` in every thread,
    and signal handlers that change the interrupted code's registers. `main.c`,
    `thread.c` and `posix.c` provide those.

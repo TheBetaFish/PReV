@@ -6,7 +6,7 @@
  *   READ, WRITE   epoll interest in the descriptor
  *   TIMER         a timerfd in the epoll set
  *   PROC          a pidfd in the epoll set (NOTE_EXIT only)
- *   VNODE         an inotify descriptor in the epoll set
+ *   VNODE         a watch on the one inotify descriptor, which is in the epoll set
  *   USER          kept here; an eventfd wakes a sleeping waiter
  *
  * epoll marks notes pending, and events are handed out from the pending list,
@@ -14,6 +14,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,7 +58,7 @@ struct d_kevent64 { struct d_kevent k; uint64_t ext[2]; };
 #include <sys/types.h>
 #include <sys/event.h>
 
-int g_kqueue(void) { return kqueue(); }
+long g_kqueue(void) { return kqueue(); }
 void kqueue_forget(int fd) { (void)fd; }
 void kqueue_dup(int fd, int copy) { (void)fd; (void)copy; }
 
@@ -135,14 +136,23 @@ static int kq_run(int kq, const char *in, int nin, char *out, int nout, size_t s
 
 static int fail(int e) { errno = e; return -1; }
 
+/* A note's interest in an inotify watch. Several notes may share one. */
+struct watch {
+	struct watch *next;		/* same bucket */
+	struct note *n;
+	int wd;				/* inotify's number for the file, or -1 */
+};
+
 struct note {
 	struct note *next;		/* hash chain */
 	struct note *qnext;		/* pending list */
 	struct d_kevent k;
 	bool enabled, pending, triggered, always;
-	int fd;				/* timerfd, pidfd or inotify, else -1 */
-	nlink_t links;			/* VNODE: to notice changes */
-	off_t size;
+	int fd;				/* timerfd or pidfd, else -1 */
+	/* VNODE only: */
+	struct watch self, parent;
+	uint32_t seen;			/* NOTE_ flags not handed out yet */
+	struct stat st;			/* to notice what changed */
 };
 #define BUCKETS 1024
 struct kq {
@@ -151,6 +161,8 @@ struct kq {
 	int users, names;	/* references in all, and program descriptors among them */
 	bool closed;
 	struct note *hash[BUCKETS];
+	int inotify;		/* made when first needed, else -1 */
+	struct watch *watches[BUCKETS];
 	struct note *head, **tail;
 };
 static pthread_mutex_t all_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -160,6 +172,7 @@ static struct name { struct name *next; int fd; struct kq *q; } *all;
 #define TAG_FD		0ull
 #define TAG_OWN		(1ull << 32)
 #define TAG_WAKE	(2ull << 32)
+#define TAG_FILES	(3ull << 32)
 
 static struct note **find(struct kq *q, uint64_t ident, int filter)
 {
@@ -233,6 +246,33 @@ static bool must_rearm(struct kq *q, struct note *n)
 	return o && o->enabled && (o->k.flags & EV_CLEAR_);
 }
 
+static int add_watch(struct kq *q, struct watch *w, struct note *n, const char *path, uint32_t mask)
+{
+	w->n = n;
+	if ((w->wd = inotify_add_watch(q->inotify, path, mask | IN_MASK_ADD)) < 0)
+		return errno;
+	struct watch **p = &q->watches[(unsigned)w->wd % BUCKETS];
+	w->next = *p;
+	*p = w;
+	return 0;
+}
+static void unwatch(struct kq *q, struct watch *w)
+{
+	bool shared = false;
+	if (w->wd < 0)
+		return;
+	for (struct watch **p = &q->watches[(unsigned)w->wd % BUCKETS]; *p; )
+		if (*p == w)
+			*p = w->next;
+		else {
+			shared |= (*p)->wd == w->wd;
+			p = &(*p)->next;
+		}
+	if (!shared)
+		inotify_rm_watch(q->inotify, w->wd);
+	w->wd = -1;
+}
+
 static void drop(struct kq *q, struct note **p)
 {
 	struct note *n = *p;
@@ -241,6 +281,8 @@ static void drop(struct kq *q, struct note **p)
 	dequeue(q, n);
 	if (n->fd >= 0)
 		close(n->fd);		/* also leaves the epoll set */
+	unwatch(q, &n->self);
+	unwatch(q, &n->parent);
 	if ((filter == F_READ || filter == F_WRITE) && !q->closed)
 		sync_fd(q, (int)n->k.ident);
 	free(n);
@@ -280,49 +322,133 @@ static int arm_timer(struct kq *q, struct note *n)
 	return own_fd(q, n);
 }
 
-static int watch_file(struct kq *q, struct note *n)
+/*
+ * inotify says nothing about a folder that is removed while it's open, as those
+ * of a kqueue always are. The folder it is in does hear of it.
+ */
+static void watch_parent(struct kq *q, struct note *n)
 {
-	char path[40];
-	struct stat st;
+	char fd[40], path[PATH_MAX];
+	ssize_t len;
 
-	if (n->fd < 0) {
-		snprintf(path, sizeof path, "/proc/self/fd/%d", (int)n->k.ident);
-		n->fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-		if (n->fd < 0 || fstat((int)n->k.ident, &st) < 0 ||
-		    inotify_add_watch(n->fd, path, IN_MODIFY | IN_ATTRIB | IN_MOVE_SELF |
-		    IN_DELETE_SELF | IN_CREATE | IN_DELETE | IN_MOVE) < 0)
-			return errno;
-		n->links = st.st_nlink;
-		n->size = st.st_size;
-	}
-	return own_fd(q, n);
+	unwatch(q, &n->parent);
+	if (!S_ISDIR(n->st.st_mode) || !n->st.st_nlink)
+		return;
+	snprintf(fd, sizeof fd, "/proc/self/fd/%d", (int)n->k.ident);
+	if ((len = readlink(fd, path, sizeof path - 1)) <= 1 || path[0] != '/')
+		return;
+	path[len] = 0;
+	char *end = strrchr(path, '/');
+	end[end == path] = 0;
+	int e = add_watch(q, &n->parent, n, path, IN_DELETE | IN_MOVED_TO | IN_ONLYDIR);
+	if (e)
+		dbg("kevent: can't watch %s: %s", path, strerror(e));
 }
 
-/* Turn what inotify saw into NOTE_ flags, keeping those the program asked for. */
-static uint32_t file_changes(struct note *n)
+static int watch_file(struct kq *q, struct note *n)
 {
-	_Alignas(struct inotify_event) char b[4096];
+	struct epoll_event ev = { .events = EPOLLIN, .data.u64 = TAG_FILES };
+	char path[40];
+	int e;
+
+	if (n->self.wd < 0) {
+		if (q->inotify < 0) {
+			if ((q->inotify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC)) < 0)
+				return errno;
+			if (epoll_ctl(q->fd, EPOLL_CTL_ADD, q->inotify, &ev) < 0) {
+				e = errno;
+				close(q->inotify);
+				q->inotify = -1;
+				return e;
+			}
+		}
+		snprintf(path, sizeof path, "/proc/self/fd/%d", (int)n->k.ident);
+		if (fstat((int)n->k.ident, &n->st) < 0)
+			return errno;
+		if ((e = add_watch(q, &n->self, n, path, IN_MODIFY | IN_ATTRIB | IN_MOVE_SELF |
+		    IN_DELETE_SELF | IN_CREATE | IN_DELETE | IN_MOVE))) {
+			if (e == ENOSPC)
+				WARN_ONCE("kevent: too many files to watch; raise the "
+				    "fs.inotify.max_user_watches sysctl");
+			return e;
+		}
+		watch_parent(q, n);
+	}
+	if (n->enabled && (n->seen & n->k.fflags)) {
+		enqueue(q, n);
+		wake(q);
+	}
+	return 0;
+}
+
+/* What an inotify event means for a file, as NOTE_ flags. */
+static uint32_t file_change(struct kq *q, struct note *n, uint32_t mask, bool inside)
+{
 	uint32_t f = 0;
-	ssize_t got;
 	struct stat st;
 
-	while ((got = read(n->fd, b, sizeof b)) > 0)
-		for (char *p = b; p < b + got; ) {
-			struct inotify_event *e = (void *)p;
-			f |= e->mask & (IN_MODIFY | IN_CREATE | IN_DELETE | IN_MOVE) ? 0x2 : 0;
-			f |= e->mask & IN_ATTRIB ? 0x8 : 0;
-			f |= e->mask & IN_MOVE_SELF ? 0x20 : 0;
-			f |= e->mask & IN_DELETE_SELF ? 0x1 : 0;
-			p += sizeof *e + e->len;
-		}
-	if (f && !fstat((int)n->k.ident, &st)) {
-		f |= st.st_size > n->size ? 0x4 : 0;
-		if (st.st_nlink != n->links)
-			f |= st.st_nlink ? 0x10 : 0x11;
-		n->links = st.st_nlink;
-		n->size = st.st_size;
+	f |= mask & IN_MOVE_SELF ? 0x20 : 0;
+	f |= mask & IN_DELETE_SELF ? 0x1 : 0;
+	if (inside && (mask & (IN_CREATE | IN_DELETE | IN_MOVE)))
+		f |= 0x2;		/* in a folder, only names coming and going count */
+	if (fstat((int)n->k.ident, &st) < 0)
+		return f;
+	if (!inside && (mask & IN_MODIFY)) {
+		f |= st.st_size > n->st.st_size ? 0x2 | 0x4 : 0x2;
+		if (st.st_size < n->st.st_size)	/* emptied: Darwin calls that an attribute */
+			f = st.st_size ? f | 0x8 : (f & ~0x2u) | 0x8;
 	}
-	return f & n->k.fflags;
+	if (!st.st_nlink && n->st.st_nlink)
+		f |= 0x1;		/* removing the last name is no mere attribute */
+	else if (st.st_nlink != n->st.st_nlink)
+		f |= 0x10;
+	if (!inside && (mask & IN_ATTRIB) && st.st_nlink && (st.st_nlink == n->st.st_nlink ||
+	    st.st_mode != n->st.st_mode || st.st_uid != n->st.st_uid || st.st_gid != n->st.st_gid))
+		f |= 0x8;
+	n->st = st;
+	if (mask & IN_MOVE_SELF)
+		watch_parent(q, n);
+	return f;
+}
+static void changed(struct kq *q, struct note *n, uint32_t f)
+{
+	n->seen |= f;
+	if (n->enabled && (n->seen & n->k.fflags))
+		enqueue(q, n);
+}
+static void files_changed(struct kq *q)
+{
+	_Alignas(struct inotify_event) char b[16384];
+	ssize_t got;
+
+	while ((got = read(q->inotify, b, sizeof b)) > 0)
+		for (char *p = b; p < b + got; ) {
+			const struct inotify_event *e = (const void *)p;
+			p += sizeof *e + e->len;
+			if (e->mask & IN_Q_OVERFLOW)	/* anything may have changed */
+				for (int i = 0; i < BUCKETS; i++)
+					for (struct watch *w = q->watches[i]; w; w = w->next)
+						if (w == &w->n->self)
+							changed(q, w->n, 0x2 | file_change(q, w->n, 0, false));
+			if (e->wd < 0)
+				continue;
+			for (struct watch **at = &q->watches[(unsigned)e->wd % BUCKETS], *w; (w = *at); ) {
+				if (w->wd != e->wd) {
+					at = &w->next;
+					continue;
+				}
+				if (e->mask & IN_IGNORED) {
+					w->wd = -1;	/* the file is no more */
+					*at = w->next;
+					continue;
+				}
+				at = &w->next;
+				if (w == &w->n->self)
+					changed(q, w->n, file_change(q, w->n, e->mask, e->len));
+				else if (e->mask & IN_ISDIR)
+					changed(q, w->n, file_change(q, w->n, 0, true));
+			}
+		}
 }
 
 /* Apply one change. Returns a host errno. */
@@ -350,7 +476,7 @@ static int change(struct kq *q, const struct d_kevent *c)
 		if (!(c->flags & EV_ADD_))
 			return ENOENT;
 		n = xcalloc(1, sizeof *n);
-		n->fd = -1;
+		n->fd = n->self.wd = n->parent.wd = -1;
 		n->enabled = true;
 		n->k = *c;
 		n->next = *p;
@@ -474,7 +600,8 @@ static bool report(struct note *n, struct d_kevent *o)
 		break;
 	}
 	case F_VNODE:
-		o->fflags = file_changes(n);
+		o->fflags = n->seen & n->k.fflags;
+		n->seen = 0;
 		o->data = 0;
 		return o->fflags != 0;
 	case F_PROC: {
@@ -544,6 +671,8 @@ static void mark(struct kq *q, const struct epoll_event *ev)
 	if (tag == TAG_WAKE) {
 		if (read(q->wake, &count, 8) < 0)
 			return;
+	} else if (tag == TAG_FILES) {
+		files_changed(q);
 	} else if (tag == TAG_OWN) {
 		for (int b = 0; b < BUCKETS; b++)
 			for (struct note *n = q->hash[b]; n; n = n->next)
@@ -580,6 +709,8 @@ static void release(struct kq *q)
 	for (int b = 0; b < BUCKETS; b++)
 		while (q->hash[b])
 			drop(q, &q->hash[b]);
+	if (q->inotify >= 0)
+		close(q->inotify);
 	close(q->wake);
 	close(q->fd);
 	pthread_mutex_destroy(&q->lock);
@@ -609,13 +740,15 @@ static void in_child(void)
 		close(a->fd);
 		close(a->q->fd);
 		close(a->q->wake);
+		if (a->q->inotify >= 0)
+			close(a->q->inotify);
 	}
 	all = NULL;
 	pthread_mutex_init(&all_lock, NULL);
 }
 static void once_init(void) { pthread_atfork(before_fork, after_fork, in_child); }
 
-int g_kqueue(void)
+long g_kqueue(void)
 {
 	static pthread_once_t once = PTHREAD_ONCE_INIT;
 	pthread_once(&once, once_init);
@@ -625,6 +758,7 @@ int g_kqueue(void)
 
 	if (!q)
 		return fail(ENOMEM);
+	q->inotify = -1;
 	q->fd = epoll_create1(EPOLL_CLOEXEC);
 	q->wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	if (q->fd < 0 || q->wake < 0 || epoll_ctl(q->fd, EPOLL_CTL_ADD, q->wake, &ev) < 0 ||
@@ -768,11 +902,12 @@ static int kq_run(int kqfd, const char *in, int nin, char *out, int nout, size_t
 }
 #endif
 
-int g_kevent(int kq, const void *in, int nin, void *out, int nout, const struct timespec *ts)
+/* Long, like g_fcntl: Go compares all 64 bits with -1, and took failures for successes. */
+long g_kevent(int kq, const void *in, int nin, void *out, int nout, const struct timespec *ts)
 {
 	return kq_run(kq, in, nin, out, nout, sizeof(struct d_kevent), ts);
 }
-static int g_kevent64(int kq, const void *in, int nin, void *out, int nout, unsigned flags,
+static long g_kevent64(int kq, const void *in, int nin, void *out, int nout, unsigned flags,
     const struct timespec *ts)
 {
 	static const struct timespec zero;
