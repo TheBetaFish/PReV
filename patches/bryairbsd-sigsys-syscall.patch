@@ -1,0 +1,27 @@
+diff --git a/sys/kern/kern_sig.c b/sys/kern/kern_sig.c
+index 9f08208..0119456 100644
+--- a/sys/kern/kern_sig.c
++++ b/sys/kern/kern_sig.c
+@@ -3849,12 +3849,21 @@ int
+ kern_nosys(struct thread *td, int dummy)
+ {
+ 	struct proc *p;
++	ksiginfo_t ksi;
+ 
+ 	p = td->td_proc;
+ 
+ 	if (SV_PROC_FLAG(p, SV_SIGSYS) != 0 && kern_signosys) {
++		/*
++		 * Report which call was attempted: %rax no longer holds it
++		 * by the time the signal is delivered.
++		 */
++		ksiginfo_init(&ksi);
++		ksi.ksi_signo = SIGSYS;
++		ksi.ksi_code = SI_KERNEL;
++		ksi.ksi_info.si_syscall = td->td_sa.original_code;
+ 		PROC_LOCK(p);
+-		tdsignal(td, SIGSYS);
++		tdksignal(td, SIGSYS, &ksi);
+ 		PROC_UNLOCK(p);
+ 	}
+ 	if (kern_lognosys == 1 || kern_lognosys == 3) {
