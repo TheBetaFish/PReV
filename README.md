@@ -8,6 +8,28 @@ expects. There is no emulation and no Apple code; the C++ library is LLVM's.
     make
     ./prev path/to/macos-program args...
 
+## Why start from scratch
+
+So that all of it can be [0BSD](LICENSE), which we think is the one truly free
+license. The GPL makes you share your changes under the GPL. MIT and the other BSD
+licenses make you carry their notice around forever. 0BSD asks for nothing: use
+PReV, change it, sell it, build it into something closed, and never mention where
+it came from.
+
+You can't get there by starting from somebody else's code, because their terms come
+along with it. [Darling](https://github.com/darlinghq/darling), the best-known
+project of this kind, is under the GPL, so PReV takes no code from it. PReV's own
+code is written new, from public documentation and headers and from watching what
+real programs ask for.
+
+Code that is already 0BSD is welcome. For Metal graphics the plan is to use
+[Indium](https://github.com/darlinghq/indium), which implements Metal on top of
+Vulkan. It comes from the Darling developers, but is a separate project under 0BSD,
+apart from a few files marked otherwise. It isn't part of PReV yet: Mac programs
+reach Metal through Objective-C, which has to come first.
+
+The few parts that aren't 0BSD are listed under [License](#license).
+
 ## Status
 
 Version 0.4. Works for many C, C++, Rust and Go command-line programs. These
