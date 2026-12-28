@@ -16,17 +16,18 @@ licenses make you carry their notice around forever. 0BSD asks for nothing: use
 PReV, change it, sell it, build it into something closed, and never mention where
 it came from.
 
-You can't get there by starting from somebody else's code, because their terms come
-along with it. [Darling](https://github.com/darlinghq/darling), the best-known
-project of this kind, is under the GPL, so PReV takes no code from it. PReV's own
-code is written new, from public documentation and headers and from watching what
-real programs ask for.
+Starting from somebody else's code usually means taking on their terms. So the rule
+is about licenses, not about who wrote what: code that is 0BSD is welcome, and
+nothing else goes in. [Darling](https://github.com/darlinghq/darling), the best-known
+project of this kind, is under the GPL, so its code can't. Everything else is written
+new, from public documentation and headers and from watching what real programs ask
+for.
 
-Code that is already 0BSD is welcome. For Metal graphics the plan is to use
+For Metal graphics the plan is to use
 [Indium](https://github.com/darlinghq/indium), which implements Metal on top of
-Vulkan. It comes from the Darling developers, but is a separate project under 0BSD,
-apart from a few files marked otherwise. It isn't part of PReV yet: Mac programs
-reach Metal through Objective-C, which has to come first.
+Vulkan and is 0BSD. Its tests and one header are under other licenses, so those stay
+out. It isn't part of PReV yet: Mac programs reach Metal through Objective-C, which
+has to come first.
 
 The few parts that aren't 0BSD are listed under [License](#license).
 
@@ -165,6 +166,18 @@ Zig, so they check PReV's idea of the ABI against the true one.
 
 With `ld64.lld` installed they also cover chained fixups, and with `go` a Go
 program.
+
+## Credits
+
+0BSD doesn't ask for credit. These are here from the kindness of our hearts:
+
+- [Iglunix](https://github.com/iglunix) (Iglunix Is Like Unix) and Ella Stanforth, who
+  started [Indium](https://github.com/iglunix/indium) and made it 0BSD.
+- [darlinghq](https://github.com/darlinghq), Darling's developers, whose
+  [fork of Indium](https://github.com/darlinghq/indium) grew it into the Metal
+  implementation we plan to use.
+
+Thank you!
 
 ## License
 
